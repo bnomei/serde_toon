@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use memchr::{memchr, memchr2, memchr3, memchr_iter};
@@ -9,7 +10,7 @@ use crate::error::Location;
 use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::scan::{scan_lines, ScanLine, ScanResult};
-use super::{parse_number_token, trim_ascii};
+use super::{number_syntax, trim_ascii, NumberSyntax};
 
 type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
 pub fn parse_into<'a>(arena: &mut ArenaView<'a>, options: &DecodeOptions) -> Result<usize> {
@@ -29,8 +30,6 @@ struct ArenaParser<'a, 'b> {
     arena: &'b mut ArenaView<'a>,
     indent_size: usize,
     strict: bool,
-    active_delimiter: char,
-    delimiter_stack: Vec<char>,
     key_lookup: HashMap<SmolStr, usize>,
     null_node: Option<usize>,
     empty_string_node: Option<usize>,
@@ -44,8 +43,6 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             arena,
             indent_size,
             strict: options.strict,
-            active_delimiter: ',',
-            delimiter_stack: Vec::new(),
             key_lookup: HashMap::new(),
             null_node: None,
             empty_string_node: None,
@@ -160,7 +157,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     .build_array_value(&header)
                     .map_err(|err| self.attach_location_for_slice(scan, line, err))?;
                 let key_id = self.intern_key(&key.value);
-                let pairs = vec![Pair { key: key_id, value }];
+                let pairs = [Pair { key: key_id, value }];
                 return Ok(self.push_object(&pairs));
             }
         }
@@ -180,17 +177,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     .map_err(|err| self.attach_location_for_slice(scan, value_trimmed, err))?
             };
             let key_id = self.intern_key(&key.value);
-            let pairs = vec![Pair {
+            let pairs = [Pair {
                 key: key_id,
                 value: value_id,
             }];
             return Ok(self.push_object(&pairs));
         }
 
-        if self.strict {
-            self.parse_array_header(line)
-                .map_err(|err| self.attach_location_for_slice(scan, line, err))?;
-        }
         self.parse_value_token(line)
             .map_err(|err| self.attach_location_for_slice(scan, line, err))
     }
@@ -263,78 +256,73 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         idx: usize,
         base_level: usize,
     ) -> Result<ParsedArray> {
-        self.push_delimiter(header.delimiter);
-        let result = (|| {
-            if header.fields.is_some() && header.inline.is_some() {
-                return Err(Error::decode(
-                    "fields-bearing header cannot have inline content",
-                ));
-            }
-            if header.keyed {
-                let fields = header
-                    .fields
-                    .as_ref()
-                    .ok_or_else(|| Error::decode("keyed header requires fields"))?;
-                let (node_id, next_idx) = self.parse_keyed_block(
-                    scan,
-                    idx,
-                    base_level,
-                    fields,
-                    header.delimiter,
-                    header.len,
-                )?;
-                return Ok(ParsedArray { node_id, next_idx });
-            }
-            if let Some(inline) = header.inline {
-                let items = self.parse_inline_array(inline, header.delimiter, header.len)?;
-                if self.strict && items.len() != header.len {
-                    return Err(Error::decode("array length mismatch"));
-                }
-                return Ok(ParsedArray {
-                    node_id: self.push_array(&items),
-                    next_idx: idx,
-                });
-            }
-
-            if let Some(fields) = header.fields.as_ref() {
-                let (rows, next_idx) = self.parse_tabular_block(
-                    scan,
-                    idx,
-                    base_level,
-                    fields,
-                    header.delimiter,
-                    header.len,
-                )?;
-                if self.strict && rows.len() != header.len {
-                    return Err(Error::decode("array length mismatch"));
-                }
-                return Ok(ParsedArray {
-                    node_id: self.push_array(&rows),
-                    next_idx,
-                });
-            }
-
-            if header.len == 0 && self.strict {
-                return Ok(ParsedArray {
-                    node_id: self.push_array(&[]),
-                    next_idx: idx,
-                });
-            }
-
-            let (items, next_idx) = self.parse_list_block(scan, idx, base_level + 1, header.len)?;
-            if self.strict && header.len > 0 && items.is_empty() {
-                return Err(Error::decode("array payload required"));
-            }
+        if header.fields.is_some() && header.inline.is_some() {
+            return Err(Error::decode(
+                "fields-bearing header cannot have inline content",
+            ));
+        }
+        if header.keyed {
+            let fields = header
+                .fields
+                .as_ref()
+                .ok_or_else(|| Error::decode("keyed header requires fields"))?;
+            let (node_id, next_idx) = self.parse_keyed_block(
+                scan,
+                idx,
+                base_level,
+                fields,
+                header.delimiter,
+                header.len,
+            )?;
+            return Ok(ParsedArray { node_id, next_idx });
+        }
+        if let Some(inline) = header.inline {
+            let items = self.parse_inline_array(inline, header.delimiter, header.len)?;
             if self.strict && items.len() != header.len {
                 return Err(Error::decode("array length mismatch"));
             }
-            Ok(ParsedArray {
+            return Ok(ParsedArray {
                 node_id: self.push_array(&items),
+                next_idx: idx,
+            });
+        }
+
+        if let Some(fields) = header.fields.as_ref() {
+            let (rows, next_idx) = self.parse_tabular_block(
+                scan,
+                idx,
+                base_level,
+                fields,
+                header.delimiter,
+                header.len,
+            )?;
+            if self.strict && rows.len() != header.len {
+                return Err(Error::decode("array length mismatch"));
+            }
+            return Ok(ParsedArray {
+                node_id: self.push_array(&rows),
                 next_idx,
-            })
-        })();
-        self.pop_delimiter();
-        result
+            });
+        }
+
+        if header.len == 0 && self.strict {
+            return Ok(ParsedArray {
+                node_id: self.push_array(&[]),
+                next_idx: idx,
+            });
+        }
+
+        let (items, next_idx) = self.parse_list_block(scan, idx, base_level + 1, header.len)?;
+        if self.strict && header.len > 0 && items.is_empty() {
+            return Err(Error::decode("array payload required"));
+        }
+        if self.strict && items.len() != header.len {
+            return Err(Error::decode("array length mismatch"));
+        }
+        Ok(ParsedArray {
+            node_id: self.push_array(&items),
+            next_idx,
+        })
     }
 
     fn parse_keyed_block(
@@ -347,8 +335,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         expected_len: usize,
     ) -> Result<(usize, usize)> {
         let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
+        let mut flat_row = (self.strict && fields.iter().all(|field| field.children.is_empty()))
+            .then(SmallVec::<[Pair; 16]>::new);
         let mut pairs = Vec::new();
-        let mut pair_index = HashMap::new();
+        let mut pair_index = Some(HashMap::new());
         let mut entries = 0;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
@@ -424,8 +414,23 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     self.parse_value_token_trimmed(token)?
                 });
             }
-            let mut cursor = 0;
-            let value = self.build_field_object(fields, &values, &mut cursor);
+            let value = if let Some(row) = &mut flat_row {
+                if row.is_empty() {
+                    // Strict field names are unique. Intern only after the first row parses.
+                    row.extend(fields.iter().zip(&values).map(|(field, &value)| Pair {
+                        key: self.intern_key(&field.key.value),
+                        value,
+                    }));
+                } else {
+                    for (pair, &value) in row.iter_mut().zip(&values) {
+                        pair.value = value;
+                    }
+                }
+                self.push_object(row)
+            } else {
+                let mut cursor = 0;
+                self.build_field_object(fields, &values, &mut cursor)
+            };
             let key_id = self.intern_key(&key.value);
             insert_pair(&mut pairs, &mut pair_index, key_id, value, self.strict)?;
             entries += 1;
@@ -565,7 +570,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         cursor: &mut usize,
     ) -> usize {
         let mut pairs = Vec::with_capacity(fields.len());
-        let mut slots = HashMap::new();
+        let mut slots = Some(HashMap::new());
         for field in fields {
             let value = if field.children.is_empty() {
                 let Some(&value) = values.get(*cursor) else {
@@ -694,7 +699,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 .parse_array_from_header(&header, scan, idx, array_base_level)
                 .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
             let mut pairs = Vec::new();
-            let mut pair_index = HashMap::new();
+            let mut pair_index = Some(HashMap::new());
             let key_id = self.intern_key(&key.value);
             insert_pair(
                 &mut pairs,
@@ -742,15 +747,14 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<(usize, usize)> {
         let base_level = item_level + 1;
         let mut pairs = Vec::new();
-        let mut pair_index = HashMap::new();
+        let mut pair_index = Some(HashMap::new());
         if let Some((key, value)) = self
             .split_key_value(first_content)
             .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?
         {
-            let key = self
-                .parse_key_token(trim_ascii(key))
+            let key_id = self
+                .parse_object_key_id(key)
                 .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
-            let key_id = self.intern_key(&key.value);
             if trim_ascii(value).is_empty() {
                 let (nested, next_idx) = self
                     .parse_object_block(scan, idx, base_level + 1)
@@ -779,7 +783,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         base_level: usize,
     ) -> Result<(usize, usize)> {
         let mut pairs = Vec::new();
-        let mut pair_index = HashMap::new();
+        let mut pair_index = None;
         let next_idx = self.parse_object_block_into(
             scan,
             idx,
@@ -798,7 +802,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         mut idx: usize,
         base_level: usize,
         pairs: &mut Vec<Pair>,
-        pair_index: &mut HashMap<usize, usize>,
+        pair_index: &mut Option<HashMap<usize, usize>>,
         reject_internal_blank: bool,
     ) -> Result<usize> {
         while idx < scan.lines.len() {
@@ -867,10 +871,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 .split_key_value(content)
                 .map_err(|err| self.attach_location_for_slice(scan, content, err))?
             {
-                let key = self
-                    .parse_key_token(trim_ascii(key))
+                let key_id = self
+                    .parse_object_key_id(key)
                     .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
-                let key_id = self.intern_key(&key.value);
                 if trim_ascii(value).is_empty() {
                     let (nested, next_idx) = self
                         .parse_object_block(scan, idx + 1, base_level + 1)
@@ -919,8 +922,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             "false" => return Ok(self.push_bool(false)),
             _ => {}
         }
-        let number = parse_number_token(token);
-        if number.is_some() {
+        // Canonical unsigned integers of at most 19 digits always fit in u64.
+        let bounded_uint = match token.as_bytes() {
+            [b'0'] => true,
+            [b'1'..=b'9', rest @ ..] if rest.len() <= 18 => rest.iter().all(u8::is_ascii_digit),
+            _ => false,
+        };
+        if bounded_uint || is_number_token(token) {
             let span = self.span_for(token);
             return Ok(self.push_number(span));
         }
@@ -928,26 +936,25 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok(self.push_string(StringRef::Span(span)))
     }
 
-    fn parse_key_token(&self, token: &str) -> Result<KeyToken> {
+    fn parse_key_token(&self, token: &'a str) -> Result<KeyToken> {
+        Ok(KeyToken {
+            value: SmolStr::new(self.parse_key_text(token)?),
+        })
+    }
+
+    fn parse_key_text(&self, token: &'a str) -> Result<Cow<'a, str>> {
         let token = trim_ascii(token);
-        if token.starts_with('"') {
-            let value_ref = self.parse_quoted_ref(token)?;
-            let value = match value_ref {
-                StringRef::Span(span) => {
-                    let slice = self
-                        .arena
-                        .input
-                        .get(span.start..span.end)
-                        .ok_or_else(|| Error::decode("invalid string span"))?;
-                    SmolStr::new(slice)
-                }
-                StringRef::Owned(value) => SmolStr::new(value.as_str()),
-            };
-            Ok(KeyToken { value })
-        } else {
-            Ok(KeyToken {
-                value: SmolStr::new(token),
-            })
+        if !token.starts_with('"') {
+            return Ok(Cow::Borrowed(token));
+        }
+        match self.parse_quoted_ref(token)? {
+            StringRef::Span(span) => self
+                .arena
+                .input
+                .get(span.start..span.end)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| Error::decode("invalid string span")),
+            StringRef::Owned(value) => Ok(Cow::Owned(value)),
         }
     }
 
@@ -1087,42 +1094,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     }
 
     fn parse_array_header_inner(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
-        let mut bracket_start = None;
-        let mut in_quotes = false;
-        let mut escape = false;
-        for (idx, ch) in line.char_indices() {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if in_quotes {
-                if ch == '\\' {
-                    escape = true;
-                    continue;
-                }
-                if ch == '"' {
-                    in_quotes = false;
-                }
-                continue;
-            }
-            if ch == '"' {
-                in_quotes = true;
-                continue;
-            }
-            if ch == '[' {
-                bracket_start = Some(idx);
-                break;
-            }
-            if ch == ':' {
-                return Ok(None);
-            }
-        }
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        let bracket_start = match bracket_start {
-            Some(idx) => idx,
-            None => return Ok(None),
+        let Some(bracket_start) = super::header_bracket(line)? else {
+            return Ok(None);
         };
         let bracket_end = match line[bracket_start + 1..].find(']') {
             Some(idx) => bracket_start + 1 + idx,
@@ -1286,7 +1259,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<()> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') && !bytes.contains(&b'\\') {
+        if input.is_ascii() && !bytes.contains(&b'"') {
             let delim_byte = delimiter as u8;
             let mut start = 0;
             for idx in memchr_iter(delim_byte, bytes) {
@@ -1373,14 +1346,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<bool> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') && !bytes.contains(&b'\\') {
+        if input.is_ascii() && !bytes.contains(&b'"') {
             let delim_byte = delimiter as u8;
-            let delim_pos = memchr(delim_byte, bytes);
-            let colon_pos = memchr(b':', bytes);
-            if let Some(colon) = colon_pos {
-                if delim_pos.is_none() || delim_pos.is_some_and(|pos| colon < pos) {
-                    return Ok(false);
-                }
+            if memchr2(delim_byte, b':', bytes).is_some_and(|i| bytes[i] == b':') {
+                return Ok(false);
             }
             let mut start = 0;
             for idx in memchr_iter(delim_byte, bytes) {
@@ -1546,17 +1515,6 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         self.arena.children.reserve(scan.non_blank);
     }
 
-    fn push_delimiter(&mut self, delimiter: char) {
-        self.delimiter_stack.push(self.active_delimiter);
-        self.active_delimiter = delimiter;
-    }
-
-    fn pop_delimiter(&mut self) {
-        if let Some(previous) = self.delimiter_stack.pop() {
-            self.active_delimiter = previous;
-        }
-    }
-
     fn span_for(&self, slice: &str) -> Span {
         let base = self.arena.input.as_ptr() as usize;
         let start = slice.as_ptr() as usize - base;
@@ -1608,6 +1566,18 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         if let Some(&id) = self.key_lookup.get(key.as_str()) {
             return id;
         }
+        self.insert_new_key(key)
+    }
+
+    fn parse_object_key_id(&mut self, token: &'a str) -> Result<usize> {
+        let text = self.parse_key_text(token)?;
+        if let Some(&id) = self.key_lookup.get(text.as_ref()) {
+            return Ok(id);
+        }
+        Ok(self.insert_new_key(&SmolStr::new(text)))
+    }
+
+    fn insert_new_key(&mut self, key: &SmolStr) -> usize {
         let id = self.arena.keys.len();
         self.arena.keys.push(key.clone());
         self.key_lookup.insert(key.clone(), id);
@@ -1712,14 +1682,28 @@ struct ParsedArray {
     next_idx: usize,
 }
 
+fn is_number_token(token: &str) -> bool {
+    match number_syntax(token) {
+        // A valid integer this short has magnitude < 10^308, safely below f64::MAX.
+        Some(NumberSyntax::Integer) if token.len() <= 308 => true,
+        Some(_) => token.parse::<f64>().is_ok_and(f64::is_finite),
+        None => false,
+    }
+}
+
 fn insert_pair(
     pairs: &mut Vec<Pair>,
-    pair_index: &mut HashMap<usize, usize>,
+    pair_index: &mut Option<HashMap<usize, usize>>,
     key: usize,
     value: usize,
     reject_duplicate: bool,
 ) -> Result<()> {
-    if let Some(&idx) = pair_index.get(&key) {
+    const LINEAR_LIMIT: usize = 8;
+    let existing = match pair_index.as_ref() {
+        Some(index) => index.get(&key).copied(),
+        None => pairs.iter().position(|pair| pair.key == key),
+    };
+    if let Some(idx) = existing {
         if reject_duplicate {
             return Err(Error::decode("duplicate key"));
         }
@@ -1728,7 +1712,17 @@ fn insert_pair(
     }
     let idx = pairs.len();
     pairs.push(Pair { key, value });
-    pair_index.insert(key, idx);
+    if let Some(index) = pair_index {
+        index.insert(key, idx);
+    } else if pairs.len() > LINEAR_LIMIT {
+        *pair_index = Some(
+            pairs
+                .iter()
+                .enumerate()
+                .map(|(i, pair)| (pair.key, i))
+                .collect(),
+        );
+    }
     Ok(())
 }
 

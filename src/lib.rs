@@ -306,26 +306,29 @@ enum AutoDetectKind {
 }
 
 fn detect_auto_kind(input: &str) -> AutoDetectKind {
-    let first_non_ws = input.chars().find(|ch| !ch.is_whitespace());
-    let toon_key_pos = find_toon_key_token(input);
-    if let Some(ch) = first_non_ws {
-        if ch == '{' || ch == '[' {
-            if let Some(json_key_pos) = find_json_quoted_key(input) {
-                if toon_key_pos.is_none() || Some(json_key_pos) < toon_key_pos {
-                    return AutoDetectKind::Json;
-                }
-            }
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            return AutoDetectKind::Toon;
-        }
-    } else {
+    let Some(ch) = input.chars().find(|ch| !ch.is_whitespace()) else {
         return AutoDetectKind::Uncertain;
-    }
-    if toon_key_pos.is_some() {
+    };
+    if ch.is_ascii_alphabetic() || ch == '_' {
         return AutoDetectKind::Toon;
     }
-    AutoDetectKind::Uncertain
+    // Both key detectors require a colon. Skip their scans on long scalar arrays.
+    if ch == '[' && input.len() >= 64 && memchr::memchr(b':', input.as_bytes()).is_none() {
+        return AutoDetectKind::Uncertain;
+    }
+    let json_key = if matches!(ch, '{' | '[') {
+        find_json_quoted_key(input)
+    } else {
+        None
+    };
+    // Only a TOON key before the first JSON key can take precedence.
+    if has_toon_key_token(&input[..json_key.unwrap_or(input.len())]) {
+        AutoDetectKind::Toon
+    } else if json_key.is_some() {
+        AutoDetectKind::Json
+    } else {
+        AutoDetectKind::Uncertain
+    }
 }
 
 fn find_json_quoted_key(input: &str) -> Option<usize> {
@@ -374,8 +377,7 @@ fn find_json_quoted_key(input: &str) -> Option<usize> {
     None
 }
 
-fn find_toon_key_token(input: &str) -> Option<usize> {
-    let mut offset = 0;
+fn has_toon_key_token(input: &str) -> bool {
     for line in input.split_terminator('\n') {
         let bytes = line.as_bytes();
         let mut idx = 0;
@@ -383,7 +385,6 @@ fn find_toon_key_token(input: &str) -> Option<usize> {
             idx += 1;
         }
         if idx < bytes.len() && is_ident_start_byte(bytes[idx]) {
-            let start = offset + idx;
             idx += 1;
             while idx < bytes.len() && is_ident_continue_byte(bytes[idx]) {
                 idx += 1;
@@ -392,12 +393,11 @@ fn find_toon_key_token(input: &str) -> Option<usize> {
                 idx += 1;
             }
             if idx < bytes.len() && bytes[idx] == b':' {
-                return Some(start);
+                return true;
             }
         }
-        offset += line.len() + 1;
     }
-    None
+    false
 }
 
 fn is_ident_start_byte(byte: u8) -> bool {
@@ -414,24 +414,39 @@ fn auto_detect_error(json_err: serde_json::Error, toon_err: Error) -> Error {
     ))
 }
 
-fn canonicalize_numbers(value: Value) -> Value {
+fn canonicalize_numbers(mut value: Value) -> Value {
+    canonicalize_numbers_in_place(&mut value);
+    value
+}
+
+fn canonicalize_numbers_in_place(value: &mut Value) {
     match value {
-        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_numbers).collect()),
-        Value::Object(map) => {
-            let mapped = map
-                .into_iter()
-                .map(|(key, value)| (key, canonicalize_numbers(value)))
-                .collect();
-            Value::Object(mapped)
-        }
-        Value::Number(number) => {
-            let canonical = crate::num::number::format_json_number(&number);
-            match serde_json::from_str::<Value>(&canonical) {
-                Ok(Value::Number(number)) => Value::Number(number),
-                _ => Value::Number(number),
+        Value::Array(items) => {
+            for item in items {
+                canonicalize_numbers_in_place(item);
             }
         }
-        other => other,
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                canonicalize_numbers_in_place(item);
+            }
+        }
+        Value::Number(number) => {
+            // Rebuild integers: arbitrary_precision can store a spelling such as "-0".
+            if let Some(integer) = number.as_i64() {
+                *number = integer.into();
+                return;
+            }
+            if let Some(integer) = number.as_u64() {
+                *number = integer.into();
+                return;
+            }
+            let canonical = crate::num::number::format_json_number(number);
+            if let Ok(Value::Number(parsed)) = serde_json::from_str::<Value>(&canonical) {
+                *number = parsed;
+            }
+        }
+        _ => {}
     }
 }
 

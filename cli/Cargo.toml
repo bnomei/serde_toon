@@ -1,6 +1,6 @@
 [package]
 name = "serde_toon_format_cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Command-line interface for TOON encoding/decoding"
@@ -13,13 +13,14 @@ name = "toon"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4.5.29", features = ["derive"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["preserve_order"] }
-serde_toon = { package = "serde_toon_format", path = "..", version = "0.2.0" }
-tiktoken-rs = "0.9.1"
+clap = { version = "4.6.10", features = ["derive"] }
+memchr = "2.8.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_toon = { package = "serde_toon_format", path = "..", version = "0.3.0" }
+tiktoken-rs = "0.12.1"
 
 [dev-dependencies]
-assert_cmd = "2.1.2"
-predicates = "3.1.0"
-tempfile = "3.10.1"
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile = "3.27.0"

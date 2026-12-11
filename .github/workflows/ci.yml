@@ -95,7 +95,8 @@ jobs:
 
   benchmarks:
     name: Run benchmarks
-    runs-on: ubuntu-latest
+    # CodSpeed v4 simulation supports Ubuntu 24.04, but not 26.04.
+    runs-on: ubuntu-24.04
     needs: [fmt, clippy, test]
     if: ${{ needs.fmt.result == 'success' && needs.clippy.result == 'success' && needs.test.result == 'success' }}
     steps:

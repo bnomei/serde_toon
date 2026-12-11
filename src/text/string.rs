@@ -82,71 +82,28 @@ impl_bytesink_for_smallvec!(32);
 impl_bytesink_for_smallvec!(256);
 
 pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
-    if value.is_empty() {
+    if value.is_empty() || is_literal_like(value) {
         return (true, false);
-    }
-    if is_literal_like(value) {
-        return (true, false);
-    }
-    if !value.is_ascii() {
-        return analyze_string_unicode(value, delimiter);
     }
 
     let bytes = value.as_bytes();
-    let first = bytes[0];
-    let mut needs_quote = false;
-    let mut needs_escape = false;
-
-    if matches!(first, b' ' | b'\t' | b'-' | b'#') || first < 0x20 {
-        needs_quote = true;
-    }
-    if is_structural_byte(first, delimiter)
-        || first == b'\\'
-        || first == b'"'
-        || first == delimiter as u8
-    {
-        needs_quote = true;
-    }
-    if matches!(first, b'\\' | b'"') || first < 0x20 {
-        needs_escape = true;
-    }
-    if first == b'0' && bytes.len() > 1 && bytes[1].is_ascii_digit() {
-        needs_quote = true;
-    }
-    if bytes.len() == 1 {
-        return (needs_quote, needs_escape);
+    if bytes.iter().any(|&b| matches!(b, 0..=0x1f | b'"' | b'\\')) {
+        return (true, true);
     }
 
-    if let Some(&last) = bytes.last() {
-        if matches!(last, b' ' | b'\t') {
-            needs_quote = true;
-        }
-    }
-
-    let tail = &bytes[1..];
-    let has_escape =
-        memchr3(b'\\', b'"', b'\n', tail).is_some() || memchr2(b'\r', b'\t', tail).is_some();
-    if has_escape {
-        needs_quote = true;
-        needs_escape = true;
-    }
-
-    let has_structural = memchr(b'[', tail).is_some()
-        || memchr(b']', tail).is_some()
-        || memchr(b'{', tail).is_some()
-        || memchr(b'}', tail).is_some()
-        || memchr(b':', tail).is_some()
-        || (delimiter == ',' && memchr(b',', tail).is_some())
-        || (delimiter != ',' && memchr(delimiter as u8, tail).is_some());
-    if has_structural {
-        needs_quote = true;
-    }
-    if bytes.iter().any(|byte| *byte < 0x20) {
-        needs_quote = true;
-        needs_escape = true;
-    }
-
-    (needs_quote, needs_escape)
+    let needs_quote = matches!(bytes[0], b' ' | b'-' | b'#')
+        || value.starts_with('\u{feff}')
+        || value.ends_with(' ')
+        || (bytes[0] == b'0' && bytes.get(1).is_some_and(u8::is_ascii_digit))
+        || memchr3(b'[', b']', b':', bytes).is_some()
+        || memchr2(b'{', b'}', bytes).is_some()
+        || if delimiter.is_ascii() || value.is_ascii() {
+            // The ASCII-value path historically compares the delimiter's low byte.
+            memchr(delimiter as u8, bytes).is_some()
+        } else {
+            value.contains(delimiter)
+        };
+    (needs_quote, false)
 }
 
 pub fn escape_string_into(out: &mut String, value: &str) {
@@ -290,64 +247,4 @@ fn is_numeric_like(value: &str) -> bool {
     bytes[i..].iter().all(|b| {
         b.is_ascii_digit() || *b == b'.' || *b == b'e' || *b == b'E' || *b == b'+' || *b == b'-'
     })
-}
-
-fn is_structural_char(ch: char, delimiter: char) -> bool {
-    matches!(ch, '[' | ']' | '{' | '}' | ':') || (delimiter == ',' && ch == ',')
-}
-
-fn is_structural_byte(byte: u8, delimiter: char) -> bool {
-    matches!(byte, b'[' | b']' | b'{' | b'}' | b':') || (delimiter == ',' && byte == b',')
-}
-
-fn analyze_string_unicode(value: &str, delimiter: char) -> (bool, bool) {
-    let mut chars = value.chars();
-    let first = match chars.next() {
-        Some(ch) => ch,
-        None => return (true, false),
-    };
-
-    let mut needs_quote = false;
-    let mut needs_escape = false;
-
-    if matches!(first, ' ' | '\t' | '-' | '#' | '\u{feff}') || first < '\u{20}' {
-        needs_quote = true;
-    }
-
-    if is_structural_char(first, delimiter) || first == '\\' || first == '"' || first == delimiter {
-        needs_quote = true;
-    }
-
-    if matches!(first, '\\' | '"') || first < '\u{20}' {
-        needs_escape = true;
-    }
-
-    if first == '0' && chars.clone().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        needs_quote = true;
-    }
-
-    let mut last = first;
-    for ch in chars {
-        if is_structural_char(ch, delimiter)
-            || ch == '\\'
-            || ch == '"'
-            || ch == delimiter
-            || ch == '\n'
-            || ch == '\r'
-            || ch == '\t'
-            || ch < '\u{20}'
-        {
-            needs_quote = true;
-        }
-        if matches!(ch, '\\' | '"') || ch < '\u{20}' {
-            needs_escape = true;
-        }
-        last = ch;
-    }
-
-    if matches!(last, ' ' | '\t') {
-        needs_quote = true;
-    }
-
-    (needs_quote, needs_escape)
 }

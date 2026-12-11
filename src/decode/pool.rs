@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use crate::arena::ArenaParts;
+use crate::arena::{ArenaParts, ArenaView};
 
 #[derive(Default)]
 struct ArenaPool {
@@ -21,10 +21,13 @@ thread_local! {
     static ARENA_POOL: RefCell<ArenaPool> = RefCell::new(ArenaPool::default());
 }
 
-pub fn take_arena_parts() -> ArenaParts {
-    ARENA_POOL.with(|pool| pool.borrow_mut().take())
+pub fn take_arena(input: &str) -> ArenaView<'_> {
+    // The TLS slot is either freshly defaulted or cleared on return.
+    let parts = ARENA_POOL.with(|pool| pool.borrow_mut().take());
+    ArenaView::from_empty_parts(input, parts)
 }
 
-pub fn put_arena_parts(parts: ArenaParts) {
+pub fn put_arena_parts(mut parts: ArenaParts) {
+    parts.clear();
     ARENA_POOL.with(|pool| pool.borrow_mut().put(parts));
 }

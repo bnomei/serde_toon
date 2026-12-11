@@ -26,8 +26,6 @@ const LARGE_CONTAINER_THRESHOLD: usize = 64;
 const MAX_RESERVE_DEPTH: usize = 2;
 const RESERVE_SAMPLE_ITEMS: usize = 4;
 const PRECOMPUTE_SAMPLE_ITEMS: usize = 4;
-const PRECOMPUTE_MAX_ROWS: usize = 128;
-const PRECOMPUTE_MAX_STRINGS: usize = 2048;
 const TABULAR_STRING_CACHE_MAX_ITEMS: usize = 512;
 const SCALAR_STRING_CACHE_MAX_ITEMS: usize = 256;
 const NUMBER_CACHE_MAX_LEN: usize = 32;
@@ -242,8 +240,7 @@ pub fn to_writer<T: Serialize, W: Write>(
     validate_options(options)?;
     let value = serde_json::to_value(value)
         .map_err(|err| Error::serialize_with_source(format!("serialize failed: {err}"), err))?;
-    let mut encoder = Encoder::new_with_output(options, WriterOutput::new(writer));
-    encoder.reserve_for_value(&value);
+    let mut encoder = Encoder::new_with_output(options, WriterOutput::new(writer), 0, 0);
     encoder.precompute_string_flags(&value);
     encoder.encode_root(&value)
 }
@@ -269,8 +266,8 @@ fn encode_value(value: &Value, options: &EncodeOptions) -> Result<Vec<u8>> {
 
 struct Encoder<O: OutputSink> {
     document_delimiter: char,
-    indent_unit: Vec<u8>,
-    indent_cache: Vec<Vec<u8>>,
+    indent_size: usize,
+    indent_spaces: Vec<u8>,
     delimiter_stack: Vec<char>,
     string_cache: HashMap<char, HashMap<SmolStr, (bool, bool)>>,
     key_cache: HashMap<SmolStr, String>,
@@ -303,7 +300,12 @@ impl TabularField {
 
 impl Encoder<VecOutput> {
     fn new(options: &EncodeOptions) -> Self {
-        Self::new_with_output(options, VecOutput::new())
+        Self::new_with_output(
+            options,
+            VecOutput::new(),
+            SCALAR_NUMBER_CACHE_MAX_ITEMS,
+            TABULAR_NUMBER_CACHE_MAX_ITEMS,
+        )
     }
 
     fn take_bytes(&mut self) -> Vec<u8> {
@@ -312,21 +314,26 @@ impl Encoder<VecOutput> {
 }
 
 impl<O: OutputSink> Encoder<O> {
-    fn new_with_output(options: &EncodeOptions, out: O) -> Self {
+    fn new_with_output(
+        options: &EncodeOptions,
+        out: O,
+        scalar_number_capacity: usize,
+        tabular_number_capacity: usize,
+    ) -> Self {
         let Indent::Spaces(indent_size) = options.indent;
-        let indent_unit = vec![b' '; indent_size];
+        let indent_spaces = vec![b' '; indent_size];
         Self {
             document_delimiter: options.delimiter.as_char(),
-            indent_unit,
-            indent_cache: vec![Vec::new()],
+            indent_size,
+            indent_spaces,
             delimiter_stack: Vec::new(),
             string_cache: HashMap::with_capacity(4),
-            key_cache: HashMap::with_capacity(KEY_CACHE_MAX_ITEMS),
+            key_cache: HashMap::new(),
             scalar_string_cache: HashMap::with_capacity(4),
-            scalar_number_cache: HashMap::with_capacity(SCALAR_NUMBER_CACHE_MAX_ITEMS),
+            scalar_number_cache: HashMap::with_capacity(scalar_number_capacity),
             tabular_string_cache: HashMap::with_capacity(4),
             tabular_prefixed_string_cache: HashMap::with_capacity(4),
-            tabular_number_cache: HashMap::with_capacity(TABULAR_NUMBER_CACHE_MAX_ITEMS),
+            tabular_number_cache: HashMap::with_capacity(tabular_number_capacity),
             tabular_prefixed_number_cache: HashMap::with_capacity(4),
             tabular_last_values: Vec::new(),
             line_buf: Vec::with_capacity(128),
@@ -337,11 +344,9 @@ impl<O: OutputSink> Encoder<O> {
     fn reset(&mut self, options: &EncodeOptions) {
         let Indent::Spaces(indent_size) = options.indent;
         self.document_delimiter = options.delimiter.as_char();
-        if self.indent_unit.len() != indent_size {
-            self.indent_unit.clear();
-            self.indent_unit.resize(indent_size, b' ');
-            self.indent_cache.clear();
-            self.indent_cache.push(Vec::new());
+        if self.indent_size != indent_size {
+            self.indent_spaces = vec![b' '; indent_size];
+            self.indent_size = indent_size;
         }
         self.delimiter_stack.clear();
         self.line_buf.clear();
@@ -428,81 +433,21 @@ impl<O: OutputSink> Encoder<O> {
         if array.is_empty() {
             return;
         }
-        let mut strings_seen = 0usize;
         if array.len() <= PRECOMPUTE_SAMPLE_ITEMS && array.iter().all(is_scalar) {
             for item in array {
                 if let Value::String(value) = item {
-                    if strings_seen >= PRECOMPUTE_MAX_STRINGS {
-                        return;
-                    }
                     self.precompute_small_string(value);
-                    strings_seen += 1;
-                }
-            }
-            return;
-        }
-
-        let Some(fields) = self.sample_tabular_fields(array) else {
-            return;
-        };
-
-        for item in array.iter().take(PRECOMPUTE_MAX_ROWS) {
-            let Some(row) = item.as_object() else {
-                return;
-            };
-            if row.len() != fields.len() {
-                return;
-            }
-            for key in &fields {
-                let Some(value) = row.get(*key) else {
-                    return;
-                };
-                if !is_scalar(value) {
-                    return;
-                }
-                if let Value::String(value) = value {
-                    if strings_seen >= PRECOMPUTE_MAX_STRINGS {
-                        return;
-                    }
-                    self.precompute_small_string(value);
-                    strings_seen += 1;
                 }
             }
         }
-    }
-
-    fn sample_tabular_fields<'a>(&self, array: &'a [Value]) -> Option<Vec<&'a str>> {
-        let first = array.first()?.as_object()?;
-        if first.is_empty() {
-            return None;
-        }
-        let fields: Vec<&str> = first.keys().map(|key| key.as_str()).collect();
-        let sample = if array.len() > PRECOMPUTE_MAX_ROWS {
-            2
-        } else {
-            array.len().min(PRECOMPUTE_SAMPLE_ITEMS)
-        };
-        for item in array.iter().take(sample) {
-            let row = item.as_object()?;
-            if row.len() != fields.len() {
-                return None;
-            }
-            for key in &fields {
-                let value = row.get(*key)?;
-                if !is_scalar(value) {
-                    return None;
-                }
-            }
-        }
-        Some(fields)
     }
 
     fn encode_root(&mut self, value: &Value) -> Result<()> {
         match value {
-            Value::Object(map) if self.tabular_fields_for_map_values(map).is_some() => {
-                self.encode_keyed_object(map, 0, None, b"")
-            }
-            Value::Object(map) => self.encode_object(map, 0),
+            Value::Object(map) => match self.tabular_fields_for_map_values(map) {
+                Some(fields) => self.encode_keyed_object(map, &fields, 0, None, b""),
+                None => self.encode_object(map, 0),
+            },
             Value::Array(array) => self.encode_array_value(array, 0, None, b""),
             _ => self.with_line_buf(|encoder, line| -> Result<()> {
                 line.clear();
@@ -528,10 +473,10 @@ impl<O: OutputSink> Encoder<O> {
     fn encode_object_entry(&mut self, key: &str, value: &Value, indent_level: usize) -> Result<()> {
         match value {
             Value::Array(array) => self.encode_array_value(array, indent_level, Some(key), b""),
-            Value::Object(map) if self.tabular_fields_for_map_values(map).is_some() => {
-                self.encode_keyed_object(map, indent_level, Some(key), b"")
-            }
             Value::Object(map) => {
+                if let Some(fields) = self.tabular_fields_for_map_values(map) {
+                    return self.encode_keyed_object(map, &fields, indent_level, Some(key), b"");
+                }
                 self.with_line_buf(|encoder, line| -> Result<()> {
                     line.clear();
                     encoder.append_encoded_key(line, key);
@@ -707,18 +652,25 @@ impl<O: OutputSink> Encoder<O> {
             Value::Array(array) => {
                 self.encode_array_value(array, indent_level, Some(first_key), b"- ")?;
             }
-            Value::Object(nested) if self.tabular_fields_for_map_values(nested).is_some() => {
-                self.encode_keyed_object(nested, indent_level, Some(first_key), b"- ")?;
-            }
             Value::Object(nested) => {
-                self.with_line_buf(|encoder, line| -> Result<()> {
-                    line.clear();
-                    encoder.append_encoded_key(line, first_key);
-                    line.push(b':');
-                    encoder.write_line_with_prefix_bytes(indent_level, b"- ", line)?;
-                    Ok(())
-                })?;
-                self.encode_object(nested, indent_level + 2)?;
+                if let Some(fields) = self.tabular_fields_for_map_values(nested) {
+                    self.encode_keyed_object(
+                        nested,
+                        &fields,
+                        indent_level,
+                        Some(first_key),
+                        b"- ",
+                    )?;
+                } else {
+                    self.with_line_buf(|encoder, line| -> Result<()> {
+                        line.clear();
+                        encoder.append_encoded_key(line, first_key);
+                        line.push(b':');
+                        encoder.write_line_with_prefix_bytes(indent_level, b"- ", line)?;
+                        Ok(())
+                    })?;
+                    self.encode_object(nested, indent_level + 2)?;
+                }
             }
             _ => {
                 self.with_line_buf(|encoder, line| -> Result<()> {
@@ -741,13 +693,11 @@ impl<O: OutputSink> Encoder<O> {
     fn encode_keyed_object(
         &mut self,
         map: &serde_json::Map<String, Value>,
+        fields: &[TabularField],
         indent_level: usize,
         key: Option<&str>,
         prefix: &[u8],
     ) -> Result<()> {
-        let fields = self
-            .tabular_fields_for_map_values(map)
-            .ok_or_else(|| Error::encode("keyed tabular object is not uniform"))?;
         let delimiter = self.document_delimiter;
         self.with_line_buf(|encoder, line| -> Result<()> {
             line.clear();
@@ -787,7 +737,7 @@ impl<O: OutputSink> Encoder<O> {
                 .as_object()
                 .ok_or_else(|| Error::encode("keyed tabular entry is not an object"))?;
             let mut column = 0;
-            self.append_tabular_object_cells(&mut row, object, &fields, delimiter, &mut column)?;
+            self.append_tabular_object_cells(&mut row, object, fields, delimiter, &mut column)?;
             self.write_line_bytes(row_indent, &row)?;
         }
         Ok(())
@@ -801,10 +751,14 @@ impl<O: OutputSink> Encoder<O> {
         delimiter: char,
         column: &mut usize,
     ) -> Result<()> {
+        let mut entries = object.iter();
         for field in fields {
-            let value = object
-                .get(&field.name)
-                .ok_or_else(|| Error::encode("tabular row missing field"))?;
+            let value = match entries.next() {
+                Some((key, value)) if key == &field.name => value,
+                _ => object
+                    .get(&field.name)
+                    .ok_or_else(|| Error::encode("tabular row missing field"))?,
+            };
             if field.children.is_empty() {
                 if *column == 0 {
                     self.append_scalar_tabular(row, value, delimiter)?;
@@ -842,7 +796,7 @@ impl<O: OutputSink> Encoder<O> {
                 Ok(())
             }
             Value::Number(number) => {
-                if let Some(key) = number_cache_key(number) {
+                if let Some(key @ NumberKey::F64(_)) = number_cache_key(number) {
                     if let Some(encoded) = self.scalar_number_cache.get(&key) {
                         buf.extend_bytes(encoded);
                         return Ok(());
@@ -853,6 +807,10 @@ impl<O: OutputSink> Encoder<O> {
                     if len <= NUMBER_CACHE_MAX_LEN
                         && self.scalar_number_cache.len() < SCALAR_NUMBER_CACHE_MAX_ITEMS
                     {
+                        if self.scalar_number_cache.is_empty() {
+                            self.scalar_number_cache
+                                .reserve(SCALAR_NUMBER_CACHE_MAX_ITEMS);
+                        }
                         self.scalar_number_cache
                             .insert(key, buf.as_slice()[start..].to_vec());
                     }
@@ -918,7 +876,7 @@ impl<O: OutputSink> Encoder<O> {
                 Ok(())
             }
             Value::Number(number) => {
-                if let Some(key) = number_cache_key(number) {
+                if let Some(key @ NumberKey::F64(_)) = number_cache_key(number) {
                     if let Some(encoded) = self.tabular_number_cache.get(&key) {
                         buf.extend_bytes(encoded);
                         return Ok(());
@@ -929,6 +887,10 @@ impl<O: OutputSink> Encoder<O> {
                     if len <= NUMBER_CACHE_MAX_LEN
                         && self.tabular_number_cache.len() < TABULAR_NUMBER_CACHE_MAX_ITEMS
                     {
+                        if self.tabular_number_cache.is_empty() {
+                            self.tabular_number_cache
+                                .reserve(TABULAR_NUMBER_CACHE_MAX_ITEMS);
+                        }
                         self.tabular_number_cache
                             .insert(key, buf.as_slice()[start..].to_vec());
                     }
@@ -1001,7 +963,11 @@ impl<O: OutputSink> Encoder<O> {
                     }
                 }
                 let start = buf.len();
-                if let Some(encoded) = self
+                // Keep adjacent repeats, but format other integers instead of hashing them.
+                if !matches!(key, NumberKey::F64(_)) {
+                    buf.push_byte(delimiter_byte);
+                    append_json_number_bytes(buf, number);
+                } else if let Some(encoded) = self
                     .tabular_prefixed_number_cache
                     .get(&delimiter)
                     .and_then(|cache| cache.get(&key))
@@ -1180,6 +1146,9 @@ impl<O: OutputSink> Encoder<O> {
         escape_string_into(&mut encoded, key);
         encoded.push('"');
         if key.len() <= KEY_CACHE_MAX_LEN && self.key_cache.len() < KEY_CACHE_MAX_ITEMS {
+            if self.key_cache.is_empty() {
+                self.key_cache.reserve(KEY_CACHE_MAX_ITEMS);
+            }
             let entry = self.key_cache.entry(SmolStr::new(key)).or_insert(encoded);
             buf.extend_from_slice(entry.as_bytes());
             return;
@@ -1299,18 +1268,16 @@ impl<O: OutputSink> Encoder<O> {
         first
             .iter()
             .map(|(name, first_value)| {
-                let values: Vec<_> = rows
-                    .iter()
-                    .map(|row| row.get(name))
-                    .collect::<Option<_>>()?;
-                let children = if values.iter().all(|value| is_scalar(value)) {
+                let mut values = rows.iter().map(|row| row.get(name));
+                let children = if let Some(first_child) = first_value.as_object() {
+                    let child_rows = values
+                        .map(|value| value.and_then(Value::as_object))
+                        .collect();
+                    Self::tabular_fields_for_objects(first_child, child_rows)?
+                } else if values.all(|value| value.is_some_and(is_scalar)) {
                     Vec::new()
                 } else {
-                    let first_child = first_value.as_object()?;
-                    Self::tabular_fields_for_objects(
-                        first_child,
-                        values.iter().map(|value| value.as_object()).collect(),
-                    )?
+                    return None;
                 };
                 Some(TabularField {
                     name: name.clone(),
@@ -1328,10 +1295,14 @@ impl<O: OutputSink> Encoder<O> {
         if !self.out.is_empty() {
             self.out.push_byte(b'\n')?;
         }
-        if indent_level > 0 && !self.indent_unit.is_empty() {
-            self.ensure_indent_cache(indent_level);
-            let indent = &self.indent_cache[indent_level];
-            self.out.extend_bytes(indent)?;
+        if indent_level > 0 {
+            let len = indent_level
+                .checked_mul(self.indent_size)
+                .expect("capacity overflow");
+            if len > self.indent_spaces.len() {
+                self.indent_spaces.resize(len, b' ');
+            }
+            self.out.extend_bytes(&self.indent_spaces[..len])?;
         }
         self.out.extend_bytes(prefix)?;
         Ok(())
@@ -1346,17 +1317,6 @@ impl<O: OutputSink> Encoder<O> {
         self.begin_line_with_prefix(indent_level, prefix)?;
         self.out.extend_bytes(content)?;
         self.out.finish_line()
-    }
-
-    fn ensure_indent_cache(&mut self, level: usize) {
-        if self.indent_unit.is_empty() || level == 0 {
-            return;
-        }
-        while self.indent_cache.len() <= level {
-            let mut next = self.indent_cache.last().unwrap().clone();
-            next.extend_from_slice(&self.indent_unit);
-            self.indent_cache.push(next);
-        }
     }
 
     fn reserve_tabular_rows(&mut self, rows: usize, fields: usize) {
@@ -1431,15 +1391,16 @@ impl RowEncoder {
         let Some(first_field) = iter.next() else {
             return Ok(row);
         };
-        let value = obj
-            .get(first_field.as_str())
-            .ok_or_else(|| Error::encode("tabular row missing field"))?;
-        self.append_scalar(&mut row, value)?;
-        for field in iter {
-            let value = obj
+        let mut entries = obj.iter();
+        let mut next_value = |field: &SmolStr| match entries.next() {
+            Some((key, value)) if key.as_str() == field.as_str() => Ok(value),
+            _ => obj
                 .get(field.as_str())
-                .ok_or_else(|| Error::encode("tabular row missing field"))?;
-            self.append_scalar_prefixed(&mut row, value)?;
+                .ok_or_else(|| Error::encode("tabular row missing field")),
+        };
+        self.append_scalar(&mut row, next_value(first_field)?)?;
+        for field in iter {
+            self.append_scalar_prefixed(&mut row, next_value(field)?)?;
         }
         Ok(row)
     }
