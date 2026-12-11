@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "serde_toon_format"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Serde-compatible TOON v4.1 encoder/decoder"
@@ -22,15 +22,15 @@ name = "serde_toon"
 path = "src/lib.rs"
 
 [dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["preserve_order", "float_roundtrip"] }
-thiserror = "2.0.18"
-itoa = "1.0.17"
-ryu = "1.0.22"
-rayon = { version = "1.11.0", optional = true }
-memchr = "2.7.6"
-smallvec = "1.15.1"
-smol_str = "0.3.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
+thiserror = "2.0.21"
+itoa = "1.0.19"
+ryu = "1.0.23"
+rayon = { version = "1.12.0", optional = true }
+memchr = "2.8.4"
+smallvec = "1.16.6"
+smol_str = "0.3.7"
 
 [features]
 default = []
@@ -40,10 +40,10 @@ parallel = ["dep:rayon"]
 debug = 0
 
 [dev-dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-criterion = { version = "4.3.0", package = "codspeed-criterion-compat" }
-rstest = "0.18.2"
-pprof = { version = "0.15.0", features = ["flamegraph"] }
+serde = { version = "1.0.230", features = ["derive"] }
+criterion = { version = "6.1.0", package = "codspeed-criterion-compat" }
+rstest = "0.29.1"
+rpprof = { version = "0.18.5", default-features = false, features = ["cpp", "flamegraph"] }
 
 [[example]]
 name = "profile_encode"

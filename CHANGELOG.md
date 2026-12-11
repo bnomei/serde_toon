@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+- Reduce allocations when decoding typed tables and nested values. The streaming decoder no longer stores every blank or comment line between root fields.
+- Reuse indentation storage while encoding and speed up column lookup for parallel table output. The public API and TOON 4.1 format are unchanged.
+- Refresh dependencies, including security fixes for `serde_json` and the profiling tools. See the [release benchmarks](README.md#benchmarks) for the comparison with 0.2.0 and the official Rust implementation.
+
 ## [0.2.0] - 2026-09-28
 
 This breaking minor release upgrades the library and CLI from TOON 3.0 to the

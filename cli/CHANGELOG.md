@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+- Use the 0.3.0 codec and avoid redundant key scans when detecting JSON or TOON. Commands, flags, and the TOON 4.1 format stay the same.
+- Update CLI dependencies, including the tokenizer used by `--stats`.
+
 ## [0.2.0] - 2026-09-28
 
 First crates.io release of `serde_toon_format_cli`, providing the `toon` binary.

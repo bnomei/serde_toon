@@ -111,6 +111,18 @@ impl<'a> ArenaView<'a> {
 
     pub fn with_parts(input: &'a str, mut parts: ArenaParts) -> Self {
         parts.clear();
+        Self::from_empty_parts(input, parts)
+    }
+
+    pub(crate) fn from_empty_parts(input: &'a str, parts: ArenaParts) -> Self {
+        debug_assert!(
+            parts.nodes.is_empty()
+                && parts.strings.is_empty()
+                && parts.numbers.is_empty()
+                && parts.children.is_empty()
+                && parts.pairs.is_empty()
+                && parts.keys.is_empty()
+        );
         Self {
             input,
             nodes: parts.nodes,

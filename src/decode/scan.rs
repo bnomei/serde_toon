@@ -46,12 +46,10 @@ pub fn scan_lines(
         }
         if validate
             && end > start
+            && bytes[end - 1] == b' '
             && bytes[start..end].iter().find(|&&byte| byte != b' ') != Some(&b'#')
         {
-            let last = bytes[end - 1];
-            if last == b' ' {
-                return Err(Error::decode("trailing whitespace not allowed"));
-            }
+            return Err(Error::decode("trailing whitespace not allowed"));
         }
         let line_idx = lines.len();
         let line = build_line(bytes, start, end, indent_size, strict).map_err(|err| {
@@ -74,12 +72,10 @@ pub fn scan_lines(
     }
     if validate
         && end > start
+        && bytes[end - 1] == b' '
         && bytes[start..end].iter().find(|&&byte| byte != b' ') != Some(&b'#')
     {
-        let last = bytes[end - 1];
-        if last == b' ' {
-            return Err(Error::decode("trailing whitespace not allowed"));
-        }
+        return Err(Error::decode("trailing whitespace not allowed"));
     }
     let line_idx = lines.len();
     let line = build_line(bytes, start, end, indent_size, strict).map_err(|err| {
@@ -108,7 +104,14 @@ fn build_line(
     while end > start && bytes[end - 1] == b' ' {
         end -= 1;
     }
-    if start >= end {
+    let line = &bytes[start..end];
+    let spaces = line.iter().take_while(|&&byte| byte == b' ').count();
+    let rest = &line[spaces..];
+    // After a complete space indent, a tab belongs to the content (it may be
+    // a TSV delimiter). Otherwise a whitespace-only line is blank even in strict mode.
+    let indent_tab =
+        rest.first() == Some(&b'\t') && (spaces == 0 || !spaces.is_multiple_of(indent_size));
+    if rest.is_empty() || (indent_tab && rest.iter().all(|&byte| matches!(byte, b' ' | b'\t'))) {
         return Ok(ScanLine {
             raw_start: start,
             indent: 0,
@@ -119,69 +122,25 @@ fn build_line(
             is_comment: false,
         });
     }
-    let mut only_whitespace = true;
-    for &byte in &bytes[start..end] {
-        if byte != b' ' && byte != b'\t' {
-            only_whitespace = false;
-            break;
+    let mut indent_columns = spaces;
+    let mut indent_chars = spaces;
+    if indent_tab {
+        if strict {
+            return Err(Error::decode("tabs not allowed in indentation"));
         }
-    }
-    let spaces = bytes[start..end]
-        .iter()
-        .take_while(|&&byte| byte == b' ')
-        .count();
-    let possible_tsv = spaces > 0
-        && spaces.is_multiple_of(indent_size)
-        && bytes.get(start + spaces) == Some(&b'\t');
-    if only_whitespace && !possible_tsv {
-        return Ok(ScanLine {
-            raw_start: start,
-            indent: 0,
-            level: 0,
-            start,
-            end,
-            is_blank: true,
-            is_comment: false,
-        });
-    }
-    let mut indent_columns: usize = 0;
-    let mut indent_chars: usize = 0;
-    for &byte in &bytes[start..end] {
-        match byte {
-            b' ' => {
-                indent_columns += 1;
-                indent_chars += 1;
+        for &byte in rest {
+            match byte {
+                b' ' => indent_columns += 1,
+                b'\t' => indent_columns = indent_columns.saturating_add(indent_size),
+                _ => break,
             }
-            b'\t' => {
-                // Once a complete space indentation prefix has been consumed,
-                // HTAB may be the first (empty) cell of a tabular row.  Keep it
-                // in the content; the scope-aware parser decides whether it is
-                // a delimiter. A leading tab remains illegal indentation.
-                if indent_columns > 0
-                    && indent_columns.is_multiple_of(indent_size)
-                    && bytes[start..start + indent_chars]
-                        .iter()
-                        .all(|&byte| byte == b' ')
-                {
-                    break;
-                }
-                if strict {
-                    return Err(Error::decode("tabs not allowed in indentation"));
-                }
-                indent_columns = indent_columns.saturating_add(indent_size);
-                indent_chars += 1;
-            }
-            _ => break,
+            indent_chars += 1;
         }
     }
     // Comments are removed before indentation and every structural operation.
     // In particular, oddly-indented comments are valid and do not become blank
     // lines inside an array scope.
-    if bytes[start..start + indent_chars]
-        .iter()
-        .all(|&b| b == b' ')
-        && bytes.get(start + indent_chars) == Some(&b'#')
-    {
+    if rest.first() == Some(&b'#') {
         return Ok(ScanLine {
             raw_start: start,
             indent: 0,

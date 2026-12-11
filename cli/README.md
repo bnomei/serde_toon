@@ -1,7 +1,7 @@
 # toon CLI
 
 Command-line interface for encoding JSON to TOON and decoding TOON back to JSON.
-Version 0.2.0 targets the TOON 4.1 Working Draft. See the
+Version 0.3.0 targets the TOON 4.1 Working Draft. See the
 [release notes and migration guide](../CHANGELOG.md#020---2026-09-28) before upgrading from 0.1.x.
 
 ## Install
@@ -15,7 +15,7 @@ cargo install --path cli
 Install the released package from crates.io:
 
 ```bash
-cargo install serde_toon_format_cli --version 0.2.0 --locked
+cargo install serde_toon_format_cli --locked
 ```
 
 Run from the workspace without install:

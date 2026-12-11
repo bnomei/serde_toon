@@ -5,7 +5,7 @@ mod serde;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 
 use ::serde::de::DeserializeOwned;
 use memchr::{memchr, memchr2, memchr3, memchr_iter};
@@ -25,7 +25,7 @@ use rayon::prelude::*;
 const PARALLEL_ARRAY_MIN_ITEMS: usize = 64;
 
 pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Result<T> {
-    let mut arena = ArenaView::with_parts(input, pool::take_arena_parts());
+    let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         let mut de = self::serde::ArenaDeserializer::new(&arena, root);
@@ -38,7 +38,7 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
 }
 
 pub fn from_str_value(input: &str, options: &DecodeOptions) -> Result<Value> {
-    let mut arena = ArenaView::with_parts(input, pool::take_arena_parts());
+    let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         arena_to_value(&arena, root)
@@ -52,7 +52,7 @@ pub fn from_str_parallel<T: DeserializeOwned + Send>(
     input: &str,
     options: &DecodeOptions,
 ) -> Result<Vec<T>> {
-    let mut arena = ArenaView::with_parts(input, pool::take_arena_parts());
+    let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         let node = &arena.nodes[root];
@@ -95,8 +95,10 @@ pub fn from_slice<T: DeserializeOwned>(input: &[u8], options: &DecodeOptions) ->
 /// untrusted inputs can exhaust memory. Prefer [`from_reader_streaming`] for
 /// incremental, bounded-memory processing. For alternate decoding behavior, see
 /// [`DecodeOptions`].
-pub fn from_reader<T: DeserializeOwned, R: Read>(reader: R, options: &DecodeOptions) -> Result<T> {
-    let mut reader = BufReader::new(reader);
+pub fn from_reader<T: DeserializeOwned, R: Read>(
+    mut reader: R,
+    options: &DecodeOptions,
+) -> Result<T> {
     let mut buffer = Vec::new();
     reader
         .read_to_end(&mut buffer)
@@ -115,7 +117,7 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
 }
 
 pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
-    let mut arena = ArenaView::with_parts(input, pool::take_arena_parts());
+    let mut arena = pool::take_arena(input);
     let result = (|| {
         parser::parse_into_validate(&mut arena, options)?;
         Ok(())
@@ -174,8 +176,6 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
 struct Decoder {
     indent_size: usize,
     strict: bool,
-    active_delimiter: char,
-    delimiter_stack: Vec<char>,
     header_depths: Vec<usize>,
 }
 
@@ -187,20 +187,7 @@ impl Decoder {
         Self {
             indent_size,
             strict: options.strict,
-            active_delimiter: ',',
-            delimiter_stack: Vec::new(),
             header_depths: Vec::new(),
-        }
-    }
-
-    fn push_delimiter(&mut self, delimiter: char) {
-        self.delimiter_stack.push(self.active_delimiter);
-        self.active_delimiter = delimiter;
-    }
-
-    fn pop_delimiter(&mut self) {
-        if let Some(previous) = self.delimiter_stack.pop() {
-            self.active_delimiter = previous;
         }
     }
 
@@ -252,10 +239,6 @@ impl Decoder {
                 .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, line, err))?;
             return Ok(Value::Object(map));
         }
-        if self.strict {
-            self.parse_array_header(line)
-                .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, line, err))?;
-        }
         self.parse_value_token(line)
             .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, line, err))
     }
@@ -275,14 +258,14 @@ impl Decoder {
         self.build_array_value(&header).map(Some)
     }
 
-    fn build_array_value(&self, header: &HeaderLine) -> Result<Value> {
+    fn build_array_value(&self, header: &HeaderLine<'_>) -> Result<Value> {
         if header.keyed {
             if self.strict && header.len != 0 {
                 return Err(Error::decode("array length mismatch"));
             }
             return Ok(Value::Object(Map::new()));
         }
-        let items = match header.inline.as_deref() {
+        let items = match header.inline {
             Some(inline) => self.parse_inline_array(inline, header.delimiter, header.len)?,
             None => Vec::new(),
         };
@@ -338,7 +321,7 @@ impl Decoder {
     ) -> Result<()> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') && !bytes.contains(&b'\\') {
+        if input.is_ascii() && !bytes.contains(&b'"') {
             let delim_byte = delimiter as u8;
             let mut start = 0;
             for idx in memchr_iter(delim_byte, bytes) {
@@ -561,43 +544,9 @@ impl Decoder {
         Ok(None)
     }
 
-    fn parse_array_header(&self, line: &str) -> Result<Option<HeaderLine>> {
-        let mut bracket_start = None;
-        let mut in_quotes = false;
-        let mut escape = false;
-        for (idx, ch) in line.char_indices() {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if in_quotes {
-                if ch == '\\' {
-                    escape = true;
-                    continue;
-                }
-                if ch == '"' {
-                    in_quotes = false;
-                }
-                continue;
-            }
-            if ch == '"' {
-                in_quotes = true;
-                continue;
-            }
-            if ch == '[' {
-                bracket_start = Some(idx);
-                break;
-            }
-            if ch == ':' {
-                return Ok(None);
-            }
-        }
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        let bracket_start = match bracket_start {
-            Some(idx) => idx,
-            None => return Ok(None),
+    fn parse_array_header<'a>(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
+        let Some(bracket_start) = header_bracket(line)? else {
+            return Ok(None);
         };
         let bracket_end = match line[bracket_start + 1..].find(']') {
             Some(idx) => bracket_start + 1 + idx,
@@ -712,11 +661,7 @@ impl Decoder {
             }));
         }
         let inline = trim_ascii(&rest[1..]);
-        let inline = if inline.is_empty() {
-            None
-        } else {
-            Some(inline.to_string())
-        };
+        let inline = (!inline.is_empty()).then_some(inline);
         if fields.is_some() && inline.is_some() {
             return Err(Error::decode(
                 "fields-bearing header cannot contain inline data",
@@ -891,14 +836,10 @@ impl Decoder {
     ) -> Result<bool> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') && !bytes.contains(&b'\\') {
+        if input.is_ascii() && !bytes.contains(&b'"') {
             let delim_byte = delimiter as u8;
-            let delim_pos = memchr(delim_byte, bytes);
-            let colon_pos = memchr(b':', bytes);
-            if let Some(colon) = colon_pos {
-                if delim_pos.is_none() || delim_pos.is_some_and(|pos| colon < pos) {
-                    return Ok(false);
-                }
+            if memchr2(delim_byte, b':', bytes).is_some_and(|i| bytes[i] == b':') {
+                return Ok(false);
             }
             let mut start = 0;
             for idx in memchr_iter(delim_byte, bytes) {
@@ -1026,11 +967,12 @@ impl Decoder {
 
     fn decode_tabular_cells(
         &self,
-        tokens: &[&str],
+        tokens: &TokenBuf<'_>,
         line: &Line<'_>,
         line_idx: usize,
     ) -> Result<Vec<Value>> {
-        let mut cells = Vec::new();
+        // A wide row can still fail on its first token. Grow beyond the inline width on demand.
+        let mut cells = Vec::with_capacity(tokens.len().min(tokens.inline_size()));
         for token in tokens {
             let value = if token.is_empty() {
                 Value::String(String::new())
@@ -1046,29 +988,29 @@ impl Decoder {
     }
 
     fn materialize_fields(
-        &self,
         fields: &[FieldEntry],
-        cells: &[Value],
-        cursor: &mut usize,
-    ) -> Result<Map<String, Value>> {
+        cells: &mut std::vec::IntoIter<Value>,
+    ) -> Map<String, Value> {
         let mut map = Map::new();
         for field in fields {
             let value = if field.children.is_empty() {
-                let value = cells.get(*cursor).cloned();
-                *cursor = cursor.saturating_add(1);
-                value
+                cells.next().map(|value| match value {
+                    // visit_string can observe capacity; keep the old clone for shortened escapes.
+                    Value::String(s) if s.capacity() > s.len() => Value::String(s.clone()),
+                    value => value,
+                })
             } else {
-                Some(Value::Object(self.materialize_fields(
+                Some(Value::Object(Self::materialize_fields(
                     &field.children,
                     cells,
-                    cursor,
-                )?))
+                )))
             };
             if let Some(value) = value {
-                self.insert_key_value(&mut map, field.key.clone(), value)?;
+                // parse_field_entries rejects duplicate siblings in strict mode.
+                map.insert(field.key.value.to_string(), value);
             }
         }
-        Ok(map)
+        map
     }
 }
 
@@ -1077,13 +1019,13 @@ struct KeyToken {
     value: SmolStr,
 }
 
-struct HeaderLine {
+struct HeaderLine<'a> {
     key: Option<KeyToken>,
     len: usize,
     delimiter: char,
     keyed: bool,
     fields: Option<Vec<FieldEntry>>,
-    inline: Option<String>,
+    inline: Option<&'a str>,
 }
 
 struct FieldEntry {
@@ -1196,20 +1138,14 @@ impl<R: BufRead> LineStream<R> {
         Ok(None)
     }
 
-    fn has_more_non_blank(&mut self, decoder: &Decoder) -> Result<bool> {
-        let mut consumed = Vec::new();
-        let mut found = false;
-        while let Some(line) = self.next_line(decoder)? {
-            found = !line.line.is_blank;
-            consumed.push(line);
-            if found {
-                break;
-            }
-        }
-        for line in consumed.into_iter().rev() {
-            self.push_back(line);
-        }
-        Ok(found)
+    fn has_more_root_content(&mut self, decoder: &Decoder) -> Result<bool> {
+        // No root field or header has started its payload yet. Only here may
+        // intervening comments and blanks be discarded instead of replayed.
+        let Some(line) = self.next_non_blank(decoder)? else {
+            return Ok(false);
+        };
+        self.push_back(line);
+        Ok(true)
     }
 
     fn drain_to_end(&mut self, decoder: &Decoder) -> Result<()> {
@@ -1291,7 +1227,7 @@ impl Decoder {
             }
         }
 
-        if !stream.has_more_non_blank(self)? {
+        if !stream.has_more_root_content(self)? {
             if self.strict && first.line.indent != 0 {
                 return Err(self.attach_location_for_line_meta(
                     first.idx,
@@ -1440,11 +1376,10 @@ impl Decoder {
 
     fn parse_array_from_header_stream<R: BufRead>(
         &mut self,
-        header: &HeaderLine,
+        header: &HeaderLine<'_>,
         stream: &mut LineStream<R>,
         base_level: usize,
     ) -> Result<ParsedArray> {
-        self.push_delimiter(header.delimiter);
         self.header_depths.push(base_level);
         let result = (|| {
             if header.keyed {
@@ -1463,7 +1398,7 @@ impl Decoder {
                     value: Value::Object(map),
                 });
             }
-            if let Some(inline) = header.inline.as_deref() {
+            if let Some(inline) = header.inline {
                 let items = self.parse_inline_array(inline, header.delimiter, header.len)?;
                 if self.strict && items.len() != header.len {
                     return Err(Error::decode("array length mismatch"));
@@ -1506,7 +1441,6 @@ impl Decoder {
                 value: Value::Array(items),
             })
         })();
-        self.pop_delimiter();
         self.header_depths.pop();
         result
     }
@@ -1606,8 +1540,7 @@ impl Decoder {
                 ));
             }
             let cells = self.decode_tabular_cells(&tokens, &line.line, line.idx)?;
-            let mut cursor = 0;
-            let value = self.materialize_fields(fields, &cells, &mut cursor)?;
+            let value = Self::materialize_fields(fields, &mut cells.into_iter());
             self.insert_key_value(&mut map, key, Value::Object(value))?;
             entries += 1;
         }
@@ -1709,8 +1642,7 @@ impl Decoder {
                 ));
             }
             let cells = self.decode_tabular_cells(&tokens, &line.line, line.idx)?;
-            let mut cursor = 0;
-            let obj = self.materialize_fields(fields, &cells, &mut cursor)?;
+            let obj = Self::materialize_fields(fields, &mut cells.into_iter());
             rows.push(Value::Object(obj));
         }
         Ok(rows)
@@ -1927,6 +1859,53 @@ fn count_field_leaves(fields: &[FieldEntry]) -> usize {
         .sum()
 }
 
+#[inline(always)]
+fn header_bracket(line: &str) -> Result<Option<usize>> {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 32 {
+        let Some(first) = memchr3(b'[', b':', b'"', bytes) else {
+            return Ok(None);
+        };
+        match bytes[first] {
+            b'[' => return Ok(Some(first)),
+            b':' => return Ok(None),
+            _ => {} // Quoted delimiters need the escape-aware scan below.
+        }
+    }
+    let mut in_quotes = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escape = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+            continue;
+        }
+        if ch == '[' {
+            return Ok(Some(idx));
+        }
+        if ch == ':' {
+            return Ok(None);
+        }
+    }
+    if in_quotes {
+        return Err(Error::decode("unterminated string"));
+    }
+    Ok(None)
+}
+
 fn first_unquoted(input: &str, needle: u8) -> Option<usize> {
     let mut quoted = false;
     let mut escaped = false;
@@ -2031,20 +2010,10 @@ fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
 }
 
 pub(super) fn parse_number_token(token: &str) -> Option<serde_json::Number> {
-    if !matches_number_grammar(token) {
-        return None;
-    }
-    if is_int_with_leading_zero(token) {
-        return None;
-    }
-    if token == "-0" {
-        return serde_json::Number::from_f64(0.0);
-    }
-    let has_float = token
-        .as_bytes()
-        .iter()
-        .any(|byte| matches!(byte, b'.' | b'e' | b'E'));
-    if !has_float {
+    if let NumberSyntax::Integer = number_syntax(token)? {
+        if token == "-0" {
+            return serde_json::Number::from_f64(0.0);
+        }
         if let Ok(value) = token.parse::<i64>() {
             return Some(serde_json::Number::from(value));
         }
@@ -2058,7 +2027,12 @@ pub(super) fn parse_number_token(token: &str) -> Option<serde_json::Number> {
         .and_then(serde_json::Number::from_f64)
 }
 
-fn matches_number_grammar(token: &str) -> bool {
+enum NumberSyntax {
+    Integer,
+    Float,
+}
+
+fn number_syntax(token: &str) -> Option<NumberSyntax> {
     let bytes = token.as_bytes();
     let mut index = usize::from(bytes.first() == Some(&b'-'));
     let integer_start = index;
@@ -2066,7 +2040,12 @@ fn matches_number_grammar(token: &str) -> bool {
         index += 1;
     }
     if index == integer_start {
-        return false;
+        return None;
+    }
+    if index == bytes.len() {
+        // Only integer-only spellings forbid a multi-digit magnitude starting with zero.
+        return (index - integer_start == 1 || bytes[integer_start] != b'0')
+            .then_some(NumberSyntax::Integer);
     }
     if bytes.get(index) == Some(&b'.') {
         index += 1;
@@ -2075,7 +2054,7 @@ fn matches_number_grammar(token: &str) -> bool {
             index += 1;
         }
         if index == fraction_start {
-            return false;
+            return None;
         }
     }
     if bytes
@@ -2094,24 +2073,10 @@ fn matches_number_grammar(token: &str) -> bool {
             index += 1;
         }
         if index == exponent_start {
-            return false;
+            return None;
         }
     }
-    index == bytes.len()
-}
-
-pub(super) fn is_int_with_leading_zero(token: &str) -> bool {
-    let mut chars = token.chars();
-    let first = chars.next();
-    let rest = if first == Some('-') {
-        chars.as_str()
-    } else {
-        token
-    };
-    if rest.contains('.') || rest.contains('e') || rest.contains('E') {
-        return false;
-    }
-    rest.len() > 1 && rest.starts_with('0')
+    (index == bytes.len()).then_some(NumberSyntax::Float)
 }
 
 pub(super) fn trim_ascii(input: &str) -> &str {
