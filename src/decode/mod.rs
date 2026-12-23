@@ -2082,7 +2082,9 @@ pub(super) fn parse_number_token(token: &str) -> Option<serde_json::Number> {
 
 enum NumberSyntax {
     Integer,
-    Float,
+    /// Has a fraction and no exponent.
+    Decimal,
+    Scientific,
 }
 
 fn number_syntax(token: &str) -> Option<NumberSyntax> {
@@ -2109,6 +2111,9 @@ fn number_syntax(token: &str) -> Option<NumberSyntax> {
         if index == fraction_start {
             return None;
         }
+        if index == bytes.len() {
+            return Some(NumberSyntax::Decimal);
+        }
     }
     if bytes
         .get(index)
@@ -2129,7 +2134,7 @@ fn number_syntax(token: &str) -> Option<NumberSyntax> {
             return None;
         }
     }
-    (index == bytes.len()).then_some(NumberSyntax::Float)
+    (index == bytes.len()).then_some(NumberSyntax::Scientific)
 }
 
 pub(super) fn trim_ascii(input: &str) -> &str {

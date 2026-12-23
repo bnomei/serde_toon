@@ -1711,8 +1711,8 @@ struct ParsedArray {
 
 fn is_number_token(token: &str) -> bool {
     match number_syntax(token) {
-        // A valid integer this short has magnitude < 10^308, safely below f64::MAX.
-        Some(NumberSyntax::Integer) if token.len() <= 308 => true,
+        // Without an exponent, a number this short is below 10^308 and thus finite.
+        Some(NumberSyntax::Integer | NumberSyntax::Decimal) if token.len() <= 308 => true,
         Some(_) => token.parse::<f64>().is_ok_and(f64::is_finite),
         None => false,
     }
