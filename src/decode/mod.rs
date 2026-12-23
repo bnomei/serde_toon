@@ -30,6 +30,10 @@ const PARALLEL_MIN_VALUES: usize = 32 * 1024;
 #[cfg(feature = "parallel")]
 const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 
+/// Shorter text is copied into a `Value` instead of moved, because shrinking it would cost
+/// more.
+const MIN_MOVED_TEXT: usize = 1024;
+
 /// A shared map layout costs one extra map, so use it only for this many rows or more.
 const MIN_LAYOUT_ROWS: usize = 3;
 
@@ -219,6 +223,9 @@ fn arena_to_value(
         NodeKind::String => {
             if let NodeData::String(index) = node.data {
                 if let Some(StringRef::Owned(value)) = strings.get_mut(index) {
+                    if value.len() < MIN_MOVED_TEXT {
+                        return Ok(Value::String(value.clone()));
+                    }
                     let mut value = std::mem::take(value);
                     value.shrink_to_fit();
                     return Ok(Value::String(value));

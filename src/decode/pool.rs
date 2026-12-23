@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 
+use super::parser::ParserLists;
 use crate::arena::{ArenaParts, ArenaView};
 
 /// Up to this many nodes, about 1 MB, a thread keeps its arena for good.
@@ -24,6 +25,8 @@ impl ArenaPool {
 
 thread_local! {
     static ARENA_POOL: RefCell<ArenaPool> = RefCell::new(ArenaPool::default());
+    /// What the parser needs besides the arena, freed together with it.
+    pub static PARSER_LISTS: Cell<ParserLists> = Cell::new(ParserLists::default());
     static SMALL_USES: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -35,6 +38,7 @@ pub fn take_arena(input: &str) -> ArenaView<'_> {
 
 pub fn put_arena_parts(mut parts: ArenaParts) {
     if parts.nodes.capacity() > SMALL_ARENA_NODES && is_too_large(&parts) {
+        PARSER_LISTS.take();
         return;
     }
     parts.clear();

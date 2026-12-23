@@ -25,18 +25,19 @@ pub struct ScanResult {
     pub non_blank: usize,
 }
 
+/// Fills `scan`, whose list of lines is empty.
 pub fn scan_lines(
+    scan: &mut ScanResult,
     input: &str,
     indent_size: usize,
     strict: bool,
     validate: bool,
-) -> Result<ScanResult> {
+) -> Result<()> {
     if indent_size == 0 {
         return Err(Error::decode("indent size must be greater than zero"));
     }
     let bytes = input.as_bytes();
-    let mut lines = Vec::new();
-    let mut non_blank = 0;
+    let ScanResult { lines, non_blank } = scan;
     // A BOM is syntax only at byte zero. Keeping offsets in the original input
     // lets arena spans and diagnostics continue to refer to the caller's text.
     let mut start = if bytes.starts_with(b"\xEF\xBB\xBF") {
@@ -65,7 +66,7 @@ pub fn scan_lines(
             })
         })?;
         if !line.is_blank {
-            non_blank += 1;
+            *non_blank += 1;
         }
         lines.push(line);
         start = idx + 1;
@@ -91,11 +92,11 @@ pub fn scan_lines(
         })
     })?;
     if !line.is_blank {
-        non_blank += 1;
+        *non_blank += 1;
     }
     lines.push(line);
 
-    Ok(ScanResult { lines, non_blank })
+    Ok(())
 }
 
 fn build_line(
