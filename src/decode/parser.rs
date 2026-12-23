@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::mem::take;
+use std::mem::{size_of, take};
 
 use memchr::{memchr, memchr2};
 use smallvec::SmallVec;
@@ -11,7 +11,7 @@ use crate::error::Location;
 use crate::text::string::is_canonical_unquoted_key;
 use crate::{DecodeOptions, Error, Indent, Result};
 
-use super::pool::PARSER_LISTS;
+use super::pool::with_lists;
 use super::scan::{scan_lines, ScanLine, ScanResult};
 use super::{
     has_control_character, number_syntax, split_delimited, split_key_value, split_row, trim_ascii,
@@ -25,14 +25,14 @@ const LINEAR_KEYS: usize = 8;
 const NO_KEY: usize = usize::MAX;
 
 pub fn parse_into<'a>(arena: &mut ArenaView<'a>, options: &DecodeOptions) -> Result<usize> {
-    ArenaParser::new(arena, options, false).parse()
+    with_lists(|lists| ArenaParser::new(arena, lists, options, false).parse())
 }
 
 pub fn parse_into_validate<'a>(
     arena: &mut ArenaView<'a>,
     options: &DecodeOptions,
 ) -> Result<usize> {
-    ArenaParser::new(arena, options, true).parse()
+    with_lists(|lists| ArenaParser::new(arena, lists, options, true).parse())
 }
 
 /// Working lists that a thread keeps for its next document.
@@ -47,13 +47,23 @@ pub struct ParserLists {
     open_items: Vec<usize>,
 }
 
+impl ParserLists {
+    /// The bytes that the lists have room for.
+    pub fn room(&self) -> usize {
+        self.lines.capacity() * size_of::<ScanLine>()
+            + self.next_keys.capacity() * size_of::<usize>()
+            + self.open_pairs.capacity() * size_of::<Pair>()
+            + self.open_items.capacity() * size_of::<usize>()
+    }
+}
+
 struct ArenaParser<'a, 'b> {
     arena: &'b mut ArenaView<'a>,
     indent_size: usize,
     strict: bool,
     /// Ids by key, once there are more than `LINEAR_KEYS`.
     key_lookup: HashMap<SmolStr, usize>,
-    lists: ParserLists,
+    lists: &'b mut ParserLists,
     /// The last key seen.
     last_key: usize,
     null_node: Option<usize>,
@@ -64,14 +74,23 @@ struct ArenaParser<'a, 'b> {
 }
 
 impl<'a, 'b> ArenaParser<'a, 'b> {
-    fn new(arena: &'b mut ArenaView<'a>, options: &DecodeOptions, validate: bool) -> Self {
+    fn new(
+        arena: &'b mut ArenaView<'a>,
+        lists: &'b mut ParserLists,
+        options: &DecodeOptions,
+        validate: bool,
+    ) -> Self {
         let Indent::Spaces(indent_size) = options.indent;
+        lists.lines.clear();
+        lists.next_keys.clear();
+        lists.open_pairs.clear();
+        lists.open_items.clear();
         Self {
             arena,
             indent_size,
             strict: options.strict,
             key_lookup: HashMap::new(),
-            lists: PARSER_LISTS.take(),
+            lists,
             last_key: 0,
             null_node: None,
             empty_string_node: None,
@@ -94,16 +113,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             self.validate,
         )
         .and_then(|()| self.parse_document(&scan));
-        let mut lists = self.lists;
-        // The number of nodes decides when a thread frees its lists. Blank lines add none.
+        // Blank lines need far more room here than the rest of the document needs elsewhere.
         if scan.lines.capacity() <= self.arena.nodes.capacity() {
-            lists.lines = scan.lines;
-            lists.lines.clear();
+            self.lists.lines = scan.lines;
         }
-        lists.next_keys.clear();
-        lists.open_pairs.clear();
-        lists.open_items.clear();
-        PARSER_LISTS.set(lists);
         root
     }
 
