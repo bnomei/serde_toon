@@ -33,6 +33,9 @@ const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 /// Room is made for this many items before they are read, or fewer if the header says so.
 const MAX_EXPECTED_ITEMS: usize = 64;
 
+/// Objects this many levels apart share an entry in `Decoder::object_rooms`.
+const OBJECT_LEVELS: usize = 16;
+
 /// Shorter text is copied into a `Value` instead of moved, because shrinking it would cost
 /// more.
 const MIN_MOVED_TEXT: usize = 1024;
@@ -144,6 +147,10 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
     options: &DecodeOptions,
 ) -> Result<T> {
     let mut decoder = Decoder::new(options);
+    if !is_value::<T>() {
+        // These maps are dropped soon, so even the first ones can have spare room.
+        decoder.object_rooms = [7; OBJECT_LEVELS];
+    }
     let value = decoder.decode_reader_streaming(reader)?;
     if is_value::<T>() && !decoder.has_private_key.get() {
         // Deserializing a `Value` from a `Value` would rebuild every map.
@@ -342,6 +349,9 @@ struct Decoder {
     strict: bool,
     header_depths: Vec<usize>,
     has_private_key: Cell<bool>,
+    /// The room that the next object at each level starts with. Objects at one level are
+    /// often alike, and growing a small block can wait for the thread that allocated it.
+    object_rooms: [usize; OBJECT_LEVELS],
 }
 
 type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
@@ -354,6 +364,7 @@ impl Decoder {
             strict: options.strict,
             header_depths: Vec::new(),
             has_private_key: Cell::new(false),
+            object_rooms: [0; OBJECT_LEVELS],
         }
     }
 
@@ -1261,7 +1272,10 @@ impl Decoder {
         base_level: usize,
         reject_internal_blank: bool,
     ) -> Result<Map<String, Value>> {
-        let mut map = Map::new();
+        let level_slot = base_level % OBJECT_LEVELS;
+        // Objects inside this one may share its entry. Only one of them may use a guess, or a
+        // chain of small objects would repeat the room of a large one.
+        let mut map = Map::with_capacity(std::mem::take(&mut self.object_rooms[level_slot]));
         while let Some(line) = stream.next_line(self)? {
             if line.line.is_comment {
                 continue;
@@ -1361,6 +1375,14 @@ impl Decoder {
                 Error::decode("scalar line not allowed in object scope"),
             ));
         }
+        // Maps grow in these steps, so an object that is a little larger still fits.
+        self.object_rooms[level_slot] = match map.len() {
+            0 => 0,
+            1..=3 => 3,
+            4..=7 => 7,
+            8..=14 => 14,
+            len => len.min(MAX_EXPECTED_ITEMS),
+        };
         Ok(map)
     }
 
@@ -1470,7 +1492,7 @@ impl Decoder {
         delimiter: char,
         expected_len: usize,
     ) -> Result<Map<String, Value>> {
-        let mut map = Map::new();
+        let mut map = Map::with_capacity(self.expected_items(expected_len));
         let mut entries = 0;
         while let Some(line) = stream.next_line(self)? {
             if line.line.is_comment {

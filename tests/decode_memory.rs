@@ -4,7 +4,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use serde_json::Value;
-use serde_toon::DecodeOptions;
+use serde_toon::{DecodeOptions, Indent};
 
 struct Counting;
 
@@ -43,6 +43,11 @@ fn peak<T>(run: impl FnOnce() -> T) -> isize {
     PEAK.get() - before
 }
 
+fn on_stack<T: Send + 'static>(bytes: usize, run: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new().stack_size(bytes);
+    thread.spawn(run).unwrap().join().unwrap()
+}
+
 #[test]
 fn declared_lengths_reserve_nothing_in_non_strict_mode() {
     for fields in ["", "{x}"] {
@@ -71,4 +76,25 @@ fn nested_fields_are_not_counted_at_every_level() {
     for peak in [buffered, streamed] {
         assert!(peak < 4_000_000, "{peak} bytes for {} bytes", input.len());
     }
+}
+
+#[test]
+fn a_large_object_does_not_set_the_room_of_every_nested_one() {
+    // Objects at one level start with the room that the last one needed.
+    let mut input = String::from("big:\n");
+    for i in 0..20_000 {
+        input += &format!(" k{i}: 1\n");
+    }
+    for depth in 0..300 {
+        input += &format!("{}a:\n", " ".repeat(depth));
+    }
+    input += &format!("{}z: 1", " ".repeat(300));
+    let options = DecodeOptions::new().with_indent(Indent::spaces(1));
+    let peak = on_stack(16 << 20, move || {
+        peak(|| {
+            serde_toon::from_reader_streaming_with_options::<Value, _>(input.as_bytes(), &options)
+                .unwrap()
+        })
+    });
+    assert!(peak < 8_000_000, "{peak} bytes");
 }
