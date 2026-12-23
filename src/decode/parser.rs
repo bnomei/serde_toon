@@ -341,7 +341,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let mut flat_row = (self.strict && fields.iter().all(|field| field.children.is_empty()))
             .then(SmallVec::<[Pair; 16]>::new);
         let mut pairs = Vec::new();
-        let mut pair_index = Some(HashMap::new());
+        let mut pair_index = None;
         let mut entries = 0;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
@@ -575,7 +575,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         cursor: &mut usize,
     ) -> usize {
         let mut pairs = Vec::with_capacity(fields.len());
-        let mut slots = Some(HashMap::new());
+        let mut slots = None;
         for field in fields {
             let value = if field.children.is_empty() {
                 let Some(&value) = values.get(*cursor) else {
@@ -705,7 +705,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 .parse_array_from_header(&header, scan, idx, array_base_level)
                 .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
             let mut pairs = Vec::new();
-            let mut pair_index = Some(HashMap::new());
+            let mut pair_index = None;
             let key_id = self.intern_key(&key.value);
             insert_pair(
                 &mut pairs,
@@ -753,7 +753,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<(usize, usize)> {
         let base_level = item_level + 1;
         let mut pairs = Vec::new();
-        let mut pair_index = Some(HashMap::new());
+        let mut pair_index = None;
         if let Some((key, value)) = self
             .split_key_value(first_content)
             .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?
