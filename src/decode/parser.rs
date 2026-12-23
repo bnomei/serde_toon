@@ -1635,6 +1635,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             self.key_lookup
                 .extend(self.arena.keys.iter().cloned().zip(0..));
         } else if id > TAGGED_KEYS {
+            if self.key_lookup.len() == self.key_lookup.capacity() {
+                // Growing hashes every key again, so do it half as often as the map would.
+                self.key_lookup.reserve(3 * id);
+            }
             self.key_lookup.insert(self.arena.keys[id].clone(), id);
         }
         if let Some(next) = self.lists.next_keys.get_mut(self.last_key) {
