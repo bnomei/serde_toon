@@ -8,7 +8,7 @@ use clap::{ArgAction, Parser};
 use serde::Serialize;
 use serde_json::Value;
 use serde_toon::{DecodeOptions, Delimiter, EncodeOptions, Indent};
-use tiktoken_rs::cl100k_base;
+use tiktoken_rs::cl100k_base_singleton;
 
 /// Size of the read and write buffers.
 const BUFFER: usize = 64 * 1024;
@@ -470,9 +470,10 @@ fn report_status(mode: Mode, input_source: &InputSource, output_path: &str) {
 
 fn print_stats(value: &Value, toon: &str, leading_newlines: usize) -> Result<(), Box<dyn Error>> {
     let json = serde_json::to_string(value)?;
-    let bpe = cl100k_base()?;
-    let json_tokens = count_tokens(&bpe, &json);
-    let toon_tokens = count_tokens(&bpe, toon);
+    // The process ends after printing, and only this instance is never freed.
+    let bpe = cl100k_base_singleton();
+    let json_tokens = count_tokens(bpe, &json);
+    let toon_tokens = count_tokens(bpe, toon);
     let saved = json_tokens as isize - toon_tokens as isize;
     let pct = if json_tokens > 0 {
         ((toon_tokens as f64 - json_tokens as f64) / json_tokens as f64) * 100.0
