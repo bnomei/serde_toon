@@ -33,6 +33,9 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
     let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
+        if is_value::<T>() && !arena.keys.iter().any(|key| is_private_key(key)) {
+            return arena_to_value(&arena, root).map(value_as);
+        }
         let mut de = self::serde::ArenaDeserializer::new(&arena, root);
         T::deserialize(&mut de).map_err(|err| {
             Error::deserialize_with_source(format!("deserialize failed: {err}"), err)
@@ -116,20 +119,23 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
     options: &DecodeOptions,
 ) -> Result<T> {
     let mut decoder = Decoder::new(options);
-    let mut value = decoder.decode_reader_streaming(reader)?;
-    if !decoder.has_private_key.get() {
+    let value = decoder.decode_reader_streaming(reader)?;
+    if is_value::<T>() && !decoder.has_private_key.get() {
         // Deserializing a `Value` from a `Value` would rebuild every map.
-        match as_type::<T>(value) {
-            Ok(value) => return Ok(value),
-            Err(other) => value = other,
-        }
+        return Ok(value_as(value));
     }
     serde_json::from_value(value)
         .map_err(|err| Error::deserialize_with_source(format!("deserialize failed: {err}"), err))
 }
 
-/// Returns `value` as it is when `T` is `Value`.
-fn as_type<T>(value: Value) -> std::result::Result<T, Value> {
+/// Whether a key means something to `serde_json` alone, depending on its features. Then
+/// only its own `Deserialize` can tell what the object is.
+fn is_private_key(key: &str) -> bool {
+    key.starts_with("$serde_json::private::")
+}
+
+/// Whether `T` is `Value`, which need not be deserialized from anything else.
+fn is_value<T>() -> bool {
     /// `TypeId::of` needs `T: 'static`, which callers do not promise.
     trait Typed {
         fn id(&self) -> TypeId
@@ -148,11 +154,13 @@ fn as_type<T>(value: Value) -> std::result::Result<T, Value> {
     // SAFETY: Only the lifetime bound changes, and `id` reads no data. Types that differ
     // in lifetimes alone share an id, but `Value` has no lifetimes.
     let typed = unsafe { std::mem::transmute::<&dyn Typed, &(dyn Typed + 'static)>(typed) };
-    if typed.id() != TypeId::of::<Value>() {
-        return Err(value);
-    }
+    typed.id() == TypeId::of::<Value>()
+}
+
+fn value_as<T>(value: Value) -> T {
+    assert!(is_value::<T>());
     // SAFETY: `T` is `Value`, and `ManuallyDrop` leaves the copy as the only owner.
-    Ok(unsafe { std::mem::transmute_copy::<ManuallyDrop<Value>, T>(&ManuallyDrop::new(value)) })
+    unsafe { std::mem::transmute_copy::<ManuallyDrop<Value>, T>(&ManuallyDrop::new(value)) }
 }
 
 pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
@@ -185,9 +193,9 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
                 let token = arena
                     .get_num_str(index)
                     .ok_or_else(|| Error::decode("invalid number span"))?;
-                let number =
-                    parse_number_token(token).ok_or_else(|| Error::decode("invalid number"))?;
-                Ok(Value::Number(number))
+                number_value(token)
+                    .map(Value::Number)
+                    .ok_or_else(|| Error::decode("invalid number"))
             }
             _ => Err(Error::decode("invalid number payload")),
         },
@@ -245,6 +253,22 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
     }
 }
 
+/// Converts a token that the parser accepted as a number.
+fn number_value(token: &str) -> Option<serde_json::Number> {
+    if token != "-0" {
+        if let Ok(value) = token.parse::<i64>() {
+            return Some(value.into());
+        }
+        if let Ok(value) = token.parse::<u64>() {
+            return Some(value.into());
+        }
+    }
+    token
+        .parse::<f64>()
+        .ok()
+        .and_then(serde_json::Number::from_f64)
+}
+
 fn object_key<'a>(arena: &'a ArenaView<'_>, pair: &Pair) -> Result<&'a str> {
     arena
         .get_key(pair.key)
@@ -255,7 +279,6 @@ struct Decoder {
     indent_size: usize,
     strict: bool,
     header_depths: Vec<usize>,
-    /// A key means something to `serde_json` alone, depending on its features.
     has_private_key: Cell<bool>,
 }
 
@@ -406,7 +429,7 @@ impl Decoder {
         } else {
             token.to_string()
         };
-        if key.starts_with("$serde_json::private::") {
+        if is_private_key(&key) {
             self.has_private_key.set(true);
         }
         Ok(key)
