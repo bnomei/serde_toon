@@ -160,9 +160,10 @@ impl<'a> ArenaView<'a> {
     }
 
     /// The text of a string or number. Only strings with escapes have an entry in `strings`.
+    /// `NodeData::Number` holds the value of a plain unsigned integer, not an index.
     pub(crate) fn node_text(&self, node: &Node) -> Option<&str> {
         match node.data {
-            NodeData::None => self
+            NodeData::None | NodeData::Number(_) => self
                 .input
                 .get(node.first_child..node.first_child + node.child_len),
             NodeData::String(index) => self.get_str(index),

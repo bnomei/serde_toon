@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::mem::{size_of, take};
 use std::ops::Range;
 
-use memchr::{memchr, memchr2};
+use memchr::{memchr, memchr2, memchr3};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -15,8 +15,9 @@ use crate::{DecodeOptions, Error, Indent, Result};
 use super::pool::with_lists;
 use super::scan::{scan_lines, ScanLine, ScanResult};
 use super::{
-    first_unquoted, has_control_character, matching_brace, number_syntax, split_delimited,
-    split_key_value, split_row, split_top_level, trim_ascii, NumberSyntax, Structure, TokenBuf,
+    first_unquoted, has_control_character, matching_brace, number_syntax, skip_quoted,
+    split_delimited, split_key_value, split_row, split_top_level, trim_ascii, NumberSyntax,
+    Structure, TokenBuf,
 };
 
 /// Up to this many distinct keys, comparing them is cheaper than building any index.
@@ -294,7 +295,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
         let start = self.arena.children.len();
         if let Some(inline) = header.inline {
-            self.parse_inline_array(inline, header.delimiter)?;
+            self.parse_inline_array(inline, header.delimiter, header.len)?;
         }
         if self.strict && header.inline.is_none() && header.len > 0 {
             return Err(Error::decode("array payload required"));
@@ -303,17 +304,11 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     }
 
     /// Adds the items to the arena's children.
-    fn parse_inline_array(&mut self, inline: &'a str, delimiter: char) -> Result<()> {
-        for token in split_delimited(inline, delimiter)? {
-            let item = if token.is_empty() {
-                self.empty_string_node()
-            } else if token == "[]" {
-                let span = self.span_for(token);
-                self.push_span(NodeKind::String, span)
-            } else {
-                self.parse_value_token_trimmed(token)?
-            };
-            self.arena.children.push(item);
+    fn parse_inline_array(&mut self, inline: &'a str, delimiter: char, len: usize) -> Result<()> {
+        if !self.read_plain_cells(inline, delimiter, delimiter as u8, len) {
+            for token in split_delimited(inline, delimiter)? {
+                self.push_cell(token)?;
+            }
         }
         Ok(())
     }
@@ -347,7 +342,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
         let start = self.arena.children.len();
         if let Some(inline) = header.inline {
-            self.parse_inline_array(inline, header.delimiter)?;
+            self.parse_inline_array(inline, header.delimiter, header.len)?;
             return Ok(ParsedArray {
                 node_id: self.close_array(start, header.len)?,
                 next_idx: idx,
@@ -451,37 +446,27 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             let key = self.parse_key_token(key)?;
             let cells = trim_ascii(cells);
-            let tokens = if cells.is_empty() {
-                TokenBuf::new()
-            } else {
-                split_delimited(cells, delimiter)?
-            };
-            if self.strict && tokens.len() != leaf_count {
-                return Err(self.attach_location_for_slice(
-                    scan,
-                    content,
-                    Error::decode("tabular row field count mismatch"),
-                ));
-            }
-            let mut values = SmallVec::<[usize; 16]>::new();
-            for token in tokens {
-                values.push(if token.is_empty() {
-                    self.empty_string_node()
-                } else if token == "[]" {
-                    let span = self.span_for(token);
-                    self.push_span(NodeKind::String, span)
+            let first_cell = self.arena.children.len();
+            if cells.is_empty()
+                || !self.read_plain_cells(cells, delimiter, delimiter as u8, leaf_count)
+            {
+                let tokens = if cells.is_empty() {
+                    TokenBuf::new()
                 } else {
-                    self.parse_value_token_trimmed(token)?
-                });
+                    split_delimited(cells, delimiter)?
+                };
+                if self.strict && tokens.len() != leaf_count {
+                    return Err(self.attach_location_for_slice(
+                        scan,
+                        content,
+                        Error::decode("tabular row field count mismatch"),
+                    ));
+                }
+                for token in tokens {
+                    self.push_cell(token)?;
+                }
             }
-            if self.strict && plan.objects.is_empty() {
-                self.plan_object(fields, &mut plan, &mut 0);
-            }
-            let value = if self.strict {
-                self.push_row(&plan, &values)
-            } else {
-                self.build_field_object(fields, &values, &mut 0)
-            };
+            let value = self.push_row(fields, &mut plan, first_cell);
             let key_id = self.intern_key(&key.value);
             insert_pair(
                 &mut self.lists.open_pairs,
@@ -511,8 +496,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         delimiter: char,
     ) -> Result<usize> {
         let start = self.arena.children.len();
-        let mut tokens = TokenBuf::with_capacity(fields.len());
-        let mut value_ids: SmallVec<[usize; 16]> = SmallVec::with_capacity(fields.len());
+        let mut tokens = TokenBuf::new();
         let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
         let mut plan = RowPlan::default();
         let mut row_level = None;
@@ -554,9 +538,6 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     ));
                 }
                 row_level = Some(level);
-                if self.strict {
-                    self.plan_object(fields, &mut plan, &mut 0);
-                }
             }
             let row_level = row_level.unwrap();
             if level < row_level {
@@ -573,40 +554,170 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             if delimiter != '\t' && row_content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            if !split_row(row_content, delimiter, &mut tokens)
-                .map_err(|err| self.attach_location_for_slice(scan, row_content, err))?
-            {
-                return Ok(idx);
+            let first_cell = self.arena.children.len();
+            // A colon before the first delimiter ends the table.
+            if !self.read_plain_cells(row_content, delimiter, b':', leaf_count) {
+                if !split_row(row_content, delimiter, &mut tokens)
+                    .map_err(|err| self.attach_location_for_slice(scan, row_content, err))?
+                {
+                    return Ok(idx);
+                }
+                if tokens.len() != leaf_count && self.strict {
+                    return Err(self.attach_location_for_slice(
+                        scan,
+                        row_content,
+                        Error::decode("tabular row field count mismatch"),
+                    ));
+                }
+                for token in tokens.iter() {
+                    self.push_cell(token)
+                        .map_err(|err| self.attach_location_for_slice(scan, token, err))?;
+                }
             }
-            if tokens.len() != leaf_count && self.strict {
-                return Err(self.attach_location_for_slice(
-                    scan,
-                    row_content,
-                    Error::decode("tabular row field count mismatch"),
-                ));
-            }
-            value_ids.clear();
-            for token in tokens.iter() {
-                let value_id = if token.is_empty() {
-                    self.empty_string_node()
-                } else if *token == "[]" {
-                    let span = self.span_for(token);
-                    self.push_span(NodeKind::String, span)
-                } else {
-                    self.parse_value_token_trimmed(token)
-                        .map_err(|err| self.attach_location_for_slice(scan, token, err))?
-                };
-                value_ids.push(value_id);
-            }
-            let row_node = if self.strict {
-                self.push_row(&plan, &value_ids)
-            } else {
-                self.build_field_object(fields, &value_ids, &mut 0)
-            };
-            self.arena.children.push(row_node);
+            let row = self.push_row(fields, &mut plan, first_cell);
+            self.arena.children.push(row);
             idx += 1;
         }
         Ok(idx)
+    }
+
+    /// Adds a trimmed cell or inline item to the arena's children.
+    fn push_cell(&mut self, token: &str) -> Result<()> {
+        let node = if token.is_empty() {
+            self.empty_string_node()
+        } else if token == "[]" {
+            let span = self.span_for(token);
+            self.push_span(NodeKind::String, span)
+        } else {
+            self.parse_value_token_trimmed(token)?
+        };
+        self.arena.children.push(node);
+        Ok(())
+    }
+
+    /// Adds `count` cells to the arena's children in one pass over `text`. Returns false and
+    /// adds nothing if anything is unusual, such as a wrong count or `stop` before the first
+    /// delimiter. The caller then splits the text first, which finds errors in their order.
+    fn read_plain_cells(&mut self, text: &str, delimiter: char, stop: u8, count: usize) -> bool {
+        let children = self.arena.children.len();
+        let nodes = self.arena.nodes.len();
+        let strings = self.arena.strings.len();
+        let shared = (self.null_node, self.empty_string_node);
+        if self
+            .try_read_cells(text, delimiter as u8, stop, count)
+            .is_some()
+        {
+            return true;
+        }
+        self.arena.children.truncate(children);
+        self.arena.nodes.truncate(nodes);
+        self.arena.strings.truncate(strings);
+        (self.null_node, self.empty_string_node) = shared;
+        false
+    }
+
+    /// Reads the cell at `at` if it is an integer or decimal with nothing after it.
+    #[inline]
+    fn read_number_cell(
+        &mut self,
+        bytes: &[u8],
+        at: usize,
+        delimiter: u8,
+    ) -> Option<(usize, usize)> {
+        let digits = at + usize::from(bytes[at] == b'-');
+        let (value, integer_end) = read_digits(bytes, digits);
+        let integer = &bytes[digits..integer_end];
+        let mut end = integer_end;
+        if bytes.get(end) == Some(&b'.') {
+            end = read_digits(bytes, end + 1).1;
+        }
+        let is_whole_cell = bytes.get(end).is_none_or(|&byte| byte == delimiter);
+        // Without an exponent, a number this short is below 10^308 and thus finite.
+        if integer.is_empty() || !is_whole_cell || end - at > 308 {
+            return None;
+        }
+        let span = Span { start: at, end };
+        let node = if end > integer_end + 1 {
+            self.push_span(NodeKind::Number, span)
+        } else if end > integer_end || (integer.len() > 1 && integer[0] == b'0') {
+            // `1.` and `007` are text.
+            return None;
+        } else if digits == at && is_bounded_uint(integer) {
+            self.push_uint(value, span)
+        } else {
+            self.push_span(NodeKind::Number, span)
+        };
+        Some((node, end))
+    }
+
+    #[inline]
+    fn try_read_cells(
+        &mut self,
+        text: &str,
+        delimiter: u8,
+        mut stop: u8,
+        count: usize,
+    ) -> Option<()> {
+        let span = self.span_for(text);
+        let input = self.arena.input;
+        let bytes = &input.as_bytes()[..span.end];
+        let mut at = span.start;
+        for left in (0..count).rev() {
+            while bytes.get(at) == Some(&b' ') {
+                at += 1;
+            }
+            let begin = at;
+            let first = bytes.get(at).copied().unwrap_or(delimiter);
+            let value = if first == delimiter {
+                self.empty_string_node()
+            } else if first == b'"' {
+                let body = at + 1;
+                let len = memchr2(b'"', b'\\', &bytes[body..])?;
+                let id = if bytes[body + len] == b'"' {
+                    if has_control_character(&bytes[body..body + len]) {
+                        return None;
+                    }
+                    at = body + len + 1;
+                    let span = Span {
+                        start: body,
+                        end: body + len,
+                    };
+                    self.push_span(NodeKind::String, span)
+                } else {
+                    at = skip_quoted(bytes, body + len)?;
+                    let string = self.parse_quoted_ref(&input[begin..at]).ok()?;
+                    self.push_string(string)
+                };
+                while bytes.get(at) == Some(&b' ') {
+                    at += 1;
+                }
+                id
+            } else if let Some((id, end)) = self.read_number_cell(bytes, at, delimiter) {
+                at = end;
+                id
+            } else {
+                at = cell_end(bytes, at, delimiter, stop)?;
+                let mut end = at;
+                while bytes[end - 1] == b' ' {
+                    end -= 1;
+                }
+                let token = &input[begin..end];
+                match first {
+                    b'0'..=b'9' | b'-' | b't' | b'f' | b'n' => {
+                        self.parse_value_token_trimmed(token).ok()?
+                    }
+                    _ => self.push_span(NodeKind::String, Span { start: begin, end }),
+                }
+            };
+            self.arena.children.push(value);
+            match bytes.get(at) {
+                None => return (left == 0).then_some(()),
+                Some(&byte) if byte == delimiter => at += 1,
+                Some(_) => return None,
+            }
+            stop = delimiter;
+        }
+        None
     }
 
     /// Adds the object with these fields to `plan`. `cells` counts the cells before it.
@@ -635,14 +746,23 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         object
     }
 
-    /// Adds the objects of a row that has a value for every cell.
-    fn push_row(&mut self, plan: &RowPlan, values: &[usize]) -> usize {
+    /// Adds the objects of a row, whose cells are the arena's last children.
+    fn push_row(&mut self, fields: &[FieldEntry], plan: &mut RowPlan, first_cell: usize) -> usize {
+        if !self.strict {
+            let row = self.build_field_object(fields, &mut { first_cell });
+            self.arena.children.truncate(first_cell);
+            return row;
+        }
+        if plan.objects.is_empty() {
+            self.plan_object(fields, plan, &mut 0);
+        }
         let row = self.arena.nodes.len();
         let first_pair = self.arena.pairs.len();
+        let cells = &self.arena.children[first_cell..];
         let pairs = plan.fields.iter().map(|&(key, source)| Pair {
             key,
             value: match source {
-                Source::Cell(at) => values[at],
+                Source::Cell(at) => cells[at],
                 Source::Object(at) => row + at,
             },
         });
@@ -654,30 +774,26 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             child_len: fields.len(),
         });
         self.arena.nodes.extend(objects);
+        self.arena.children.truncate(first_cell);
         row
     }
 
-    fn build_field_object(
-        &mut self,
-        fields: &[FieldEntry],
-        values: &[usize],
-        cursor: &mut usize,
-    ) -> usize {
+    /// A row may have fewer cells than fields, and fields may repeat.
+    fn build_field_object(&mut self, fields: &[FieldEntry], cell: &mut usize) -> usize {
         let mut pairs = Vec::with_capacity(fields.len());
         let mut seen = SeenKeys::default();
         for field in fields {
             let value = if field.children.is_empty() {
-                let Some(&value) = values.get(*cursor) else {
-                    *cursor += 1;
+                let value = self.arena.children.get(*cell).copied();
+                *cell += 1;
+                let Some(value) = value else {
                     continue;
                 };
-                *cursor += 1;
                 value
             } else {
-                self.build_field_object(&field.children, values, cursor)
+                self.build_field_object(&field.children, cell)
             };
             let key = self.intern_key(&field.key.value);
-            // Duplicate field names are rejected while parsing the header.
             insert_pair(&mut pairs, 0, &mut seen, key, value, false)
                 .expect("non-strict insertion cannot fail");
         }
@@ -998,18 +1114,17 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             "false" => return Ok(self.push_bool(false)),
             _ => {}
         }
-        // Canonical unsigned integers of at most 19 digits always fit in u64.
-        let bounded_uint = match token.as_bytes() {
-            [b'0'] => true,
-            [b'1'..=b'9', rest @ ..] if rest.len() <= 18 => rest.iter().all(u8::is_ascii_digit),
-            _ => false,
-        };
-        if bounded_uint || is_number_token(token) {
-            let span = self.span_for(token);
-            return Ok(self.push_span(NodeKind::Number, span));
-        }
         let span = self.span_for(token);
-        Ok(self.push_span(NodeKind::String, span))
+        let (value, end) = read_digits(token.as_bytes(), 0);
+        if end == token.len() && is_bounded_uint(token.as_bytes()) {
+            return Ok(self.push_uint(value, span));
+        }
+        let kind = if is_number_token(token) {
+            NodeKind::Number
+        } else {
+            NodeKind::String
+        };
+        Ok(self.push_span(kind, span))
     }
 
     fn parse_key_token(&self, token: &'a str) -> Result<KeyToken> {
@@ -1577,6 +1692,14 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         index
     }
 
+    fn push_uint(&mut self, value: u64, span: Span) -> usize {
+        let index = self.push_span(NodeKind::Number, span);
+        if let Ok(value) = usize::try_from(value) {
+            self.arena.nodes[index].data = NodeData::Number(value);
+        }
+        index
+    }
+
     fn push_bool(&mut self, value: bool) -> usize {
         self.push_node(NodeKind::Bool, NodeData::Bool(value))
     }
@@ -1655,6 +1778,36 @@ impl FieldEntry {
 struct ParsedArray {
     node_id: usize,
     next_idx: usize,
+}
+
+/// Where the unquoted cell at `at` ends. `None` if a quote or `stop` comes first.
+#[inline]
+fn cell_end(bytes: &[u8], at: usize, delimiter: u8, stop: u8) -> Option<usize> {
+    match memchr3(delimiter, stop, b'"', &bytes[at..]) {
+        Some(offset) => (bytes[at + offset] == delimiter).then_some(at + offset),
+        None => Some(bytes.len()),
+    }
+}
+
+/// Whether these digits are a canonical integer that always fits in `u64`.
+#[inline]
+fn is_bounded_uint(digits: &[u8]) -> bool {
+    matches!(digits, [_] | [b'1'..=b'9', ..]) && digits.len() <= 19
+}
+
+/// The value of the digits from `at`, modulo 2^64, and where they end.
+#[inline]
+fn read_digits(bytes: &[u8], mut at: usize) -> (u64, usize) {
+    let mut value = 0u64;
+    while let Some(&byte) = bytes.get(at) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(u64::from(digit));
+        at += 1;
+    }
+    (value, at)
 }
 
 fn is_number_token(token: &str) -> bool {

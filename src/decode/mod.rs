@@ -239,11 +239,16 @@ fn arena_to_value(
                 .map(|value| Value::String(value.to_string()))
                 .ok_or_else(|| Error::decode("invalid string span"))
         }
-        NodeKind::Number => arena
-            .node_text(node)
-            .and_then(number_value)
-            .map(Value::Number)
-            .ok_or_else(|| Error::decode("invalid number")),
+        NodeKind::Number => {
+            if let NodeData::Number(value) = node.data {
+                return Ok(Value::Number(value.into()));
+            }
+            arena
+                .node_text(node)
+                .and_then(number_value)
+                .map(Value::Number)
+                .ok_or_else(|| Error::decode("invalid number"))
+        }
         NodeKind::Array => array_to_values(arena, strings, arena.children(node)).map(Value::Array),
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);

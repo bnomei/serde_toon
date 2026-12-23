@@ -60,6 +60,12 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
                 .map(|s| visitor.visit_str(s))
                 .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
             NodeKind::Number => {
+                if let NodeData::Number(value) = node.data {
+                    return match i64::try_from(value) {
+                        Ok(value) => visitor.visit_i64(value),
+                        Err(_) => visitor.visit_u64(value as u64),
+                    };
+                }
                 let s = parse_number_str(self.arena, node)?;
                 if s == "-0" {
                     let value = s
@@ -508,18 +514,27 @@ fn parse_number_str<'a>(
 }
 
 fn parse_i64(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<i64, ArenaDeError> {
+    if let NodeData::Number(value) = node.data {
+        return i64::try_from(value).map_err(|_| ArenaDeError::custom("invalid i64"));
+    }
     let s = parse_number_str(arena, node)?;
     s.parse::<i64>()
         .map_err(|_| ArenaDeError::custom("invalid i64"))
 }
 
 fn parse_u64(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<u64, ArenaDeError> {
+    if let NodeData::Number(value) = node.data {
+        return Ok(value as u64);
+    }
     let s = parse_number_str(arena, node)?;
     s.parse::<u64>()
         .map_err(|_| ArenaDeError::custom("invalid u64"))
 }
 
 fn parse_f64(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<f64, ArenaDeError> {
+    if let NodeData::Number(value) = node.data {
+        return Ok(value as f64);
+    }
     let s = parse_number_str(arena, node)?;
     s.parse::<f64>()
         .map_err(|_| ArenaDeError::custom("invalid f64"))

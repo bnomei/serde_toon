@@ -112,3 +112,54 @@ fn objects_tell_long_similar_keys_apart_in_any_order() {
         assert_eq!(fields.keys().next(), keys.last());
     }
 }
+
+#[test]
+fn cells_and_inline_items_decode_like_fields() {
+    let too_long = "9".repeat(309);
+    let tokens = [
+        "0",
+        "-0",
+        "-7",
+        "007",
+        "1.",
+        "1.50",
+        "1e5",
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        &too_long,
+        "true",
+        "nulll",
+        "null",
+        "two words",
+        "a \"b\"",
+        "\"5\"",
+        "\"a\\nb\"",
+        "\"a\\xb\"",
+        "\"a\"b",
+        "\"a\u{1}b\"",
+    ];
+    let options = DecodeOptions::new();
+    let decode = |input: &str, path: &str| {
+        decode_to_value_with_options(input, &options)
+            .map(|value| value.pointer(path).unwrap().clone())
+            .map_err(|error| error.message)
+    };
+    for token in tokens {
+        let field = decode(&format!("a: {token}"), "/a");
+        for (input, path) in [
+            (format!("a[2]: {token},1"), "/a/0"),
+            (format!("a[2]: 1, {token} "), "/a/1"),
+            (format!("a[1]{{x,y}}:\n  {token},1"), "/a/0/x"),
+            (format!("a[1]{{x,y{{z}}}}:\n  1,{token}"), "/a/0/y/z"),
+            (format!("a[1:]{{x,y}}:\n  k: {token} ,1"), "/a/k/x"),
+        ] {
+            assert_eq!(decode(&input, path), field, "{input}");
+        }
+    }
+    // One more than `u64::MAX`.
+    let value = decode("a: 18446744073709551616", "/a").unwrap();
+    assert_eq!(value.as_f64(), Some(18446744073709551616.0));
+    let error = serde_toon::from_str::<Vec<i64>>("[1]: 9223372036854775808").unwrap_err();
+    assert_eq!(error.message, "deserialize failed: invalid i64");
+}
