@@ -30,6 +30,9 @@ const PARALLEL_MIN_VALUES: usize = 32 * 1024;
 #[cfg(feature = "parallel")]
 const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 
+/// `from_reader` starts with room for this many bytes.
+const READ_ROOM: usize = 2 * 1024;
+
 /// Room is made for this many items before they are read, or fewer if the header says so.
 const MAX_EXPECTED_ITEMS: usize = 64;
 
@@ -154,7 +157,9 @@ pub fn from_reader<T: DeserializeOwned, R: Read>(
     mut reader: R,
     options: &DecodeOptions,
 ) -> Result<T> {
-    let mut buffer = Vec::new();
+    // A reader that does not know its size would start with 32 bytes and one call for each
+    // doubling. Growing such a small block can also wait for the thread that allocated it.
+    let mut buffer = Vec::with_capacity(READ_ROOM);
     reader
         .read_to_end(&mut buffer)
         .map_err(|err| Error::decode_with_source(format!("read failed: {err}"), err))?;
