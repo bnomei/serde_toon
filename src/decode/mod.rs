@@ -345,7 +345,7 @@ impl Decoder {
             return Ok(Value::Object(Map::new()));
         }
         let items = match header.inline {
-            Some(inline) => self.parse_inline_array(inline, header.delimiter, header.len)?,
+            Some(inline) => self.parse_inline_array(inline, header.delimiter)?,
             None => Vec::new(),
         };
         if self.strict && header.inline.is_none() && header.len > 0 {
@@ -357,14 +357,9 @@ impl Decoder {
         Ok(Value::Array(items))
     }
 
-    fn parse_inline_array(
-        &self,
-        inline: &str,
-        delimiter: char,
-        expected_len: usize,
-    ) -> Result<Vec<Value>> {
-        let tokens = self.split_delimited_with_capacity(inline, delimiter, expected_len)?;
-        let mut values = Vec::new();
+    fn parse_inline_array(&self, inline: &str, delimiter: char) -> Result<Vec<Value>> {
+        let tokens = split_delimited(inline, delimiter)?;
+        let mut values = Vec::with_capacity(tokens.len());
         for token in tokens {
             if token.is_empty() {
                 values.push(Value::String(String::new()));
@@ -375,108 +370,6 @@ impl Decoder {
             }
         }
         Ok(values)
-    }
-
-    fn split_delimited<'a>(&self, input: &'a str, delimiter: char) -> Result<TokenBuf<'a>> {
-        self.split_delimited_with_capacity(input, delimiter, 0)
-    }
-
-    fn split_delimited_with_capacity<'a>(
-        &self,
-        input: &'a str,
-        delimiter: char,
-        _expected_len: usize,
-    ) -> Result<TokenBuf<'a>> {
-        let mut tokens = TokenBuf::new();
-        self.split_delimited_into(input, delimiter, &mut tokens)?;
-        Ok(tokens)
-    }
-
-    fn split_delimited_into<'a>(
-        &self,
-        input: &'a str,
-        delimiter: char,
-        tokens: &mut TokenBuf<'a>,
-    ) -> Result<()> {
-        tokens.clear();
-        let bytes = input.as_bytes();
-        if memchr(b'"', bytes).is_none() {
-            let delim_byte = delimiter as u8;
-            let mut start = 0;
-            for idx in memchr_iter(delim_byte, bytes) {
-                let token = trim_ascii(&input[start..idx]);
-                tokens.push(token);
-                start = idx + 1;
-            }
-            if start < bytes.len() || input.ends_with(delimiter) {
-                let token = trim_ascii(&input[start..]);
-                tokens.push(token);
-            }
-            return Ok(());
-        }
-
-        let mut in_quotes = false;
-        let mut escape = false;
-        let delim_byte = delimiter as u8;
-        let mut start = 0;
-        let mut idx = 0;
-
-        while idx < bytes.len() {
-            if escape {
-                escape = false;
-                idx += 1;
-                continue;
-            }
-            if in_quotes {
-                match memchr2(b'\\', b'"', &bytes[idx..]) {
-                    Some(offset) => {
-                        let pos = idx + offset;
-                        match bytes[pos] {
-                            b'\\' => {
-                                escape = true;
-                                idx = pos + 1;
-                            }
-                            b'"' => {
-                                in_quotes = false;
-                                idx = pos + 1;
-                            }
-                            _ => unreachable!("memchr2 returned unexpected byte"),
-                        }
-                    }
-                    None => {
-                        idx = bytes.len();
-                    }
-                }
-                continue;
-            }
-            match memchr2(delim_byte, b'"', &bytes[idx..]) {
-                Some(offset) => {
-                    let pos = idx + offset;
-                    if bytes[pos] == b'"' {
-                        in_quotes = true;
-                        idx = pos + 1;
-                        continue;
-                    }
-                    let token = trim_ascii(&input[start..pos]);
-                    tokens.push(token);
-                    start = pos + 1;
-                    idx = start;
-                }
-                None => {
-                    break;
-                }
-            }
-        }
-
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-
-        if start < bytes.len() || input.ends_with(delimiter) {
-            let token = trim_ascii(&input[start..]);
-            tokens.push(token);
-        }
-        Ok(())
     }
 
     fn parse_value_token(&self, token: &str) -> Result<Value> {
@@ -860,109 +753,6 @@ impl Decoder {
                 })
             }
         }
-    }
-
-    fn split_tabular_row_into<'c>(
-        &self,
-        input: &'c str,
-        delimiter: char,
-        tokens: &mut TokenBuf<'c>,
-    ) -> Result<bool> {
-        tokens.clear();
-        let bytes = input.as_bytes();
-        if memchr(b'"', bytes).is_none() {
-            let delim_byte = delimiter as u8;
-            if memchr2(delim_byte, b':', bytes).is_some_and(|i| bytes[i] == b':') {
-                return Ok(false);
-            }
-            let mut start = 0;
-            for idx in memchr_iter(delim_byte, bytes) {
-                let token = trim_ascii(&input[start..idx]);
-                tokens.push(token);
-                start = idx + 1;
-            }
-            if start < bytes.len() || input.ends_with(delimiter) {
-                let token = trim_ascii(&input[start..]);
-                tokens.push(token);
-            }
-            return Ok(true);
-        }
-
-        let mut in_quotes = false;
-        let mut escape = false;
-        let delim_byte = delimiter as u8;
-        let mut start = 0;
-        let mut idx = 0;
-        let mut saw_delim = false;
-        let mut colon_before_delim = false;
-
-        while idx < bytes.len() {
-            if escape {
-                escape = false;
-                idx += 1;
-                continue;
-            }
-            if in_quotes {
-                match memchr2(b'\\', b'"', &bytes[idx..]) {
-                    Some(offset) => {
-                        let pos = idx + offset;
-                        match bytes[pos] {
-                            b'\\' => {
-                                escape = true;
-                                idx = pos + 1;
-                            }
-                            b'"' => {
-                                in_quotes = false;
-                                idx = pos + 1;
-                            }
-                            _ => unreachable!("memchr2 returned unexpected byte"),
-                        }
-                    }
-                    None => {
-                        idx = bytes.len();
-                    }
-                }
-                continue;
-            }
-
-            match memchr3(delim_byte, b'"', b':', &bytes[idx..]) {
-                Some(offset) => {
-                    let pos = idx + offset;
-                    match bytes[pos] {
-                        b'"' => {
-                            in_quotes = true;
-                            idx = pos + 1;
-                        }
-                        b':' => {
-                            if !saw_delim {
-                                colon_before_delim = true;
-                            }
-                            idx = pos + 1;
-                        }
-                        _ => {
-                            let token = trim_ascii(&input[start..pos]);
-                            tokens.push(token);
-                            start = pos + 1;
-                            idx = start;
-                            saw_delim = true;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        if colon_before_delim {
-            return Ok(false);
-        }
-        if start < bytes.len() || input.ends_with(delimiter) {
-            let token = trim_ascii(&input[start..]);
-            tokens.push(token);
-        }
-        Ok(true)
     }
 
     fn insert_key_value(
@@ -1509,7 +1299,7 @@ impl Decoder {
                 });
             }
             if let Some(inline) = header.inline {
-                let items = self.parse_inline_array(inline, header.delimiter, header.len)?;
+                let items = self.parse_inline_array(inline, header.delimiter)?;
                 if self.strict && items.len() != header.len {
                     return Err(Error::decode("array length mismatch"));
                 }
@@ -1638,7 +1428,7 @@ impl Decoder {
             let tokens = if cells.is_empty() {
                 TokenBuf::new()
             } else {
-                self.split_delimited(cells, delimiter)?
+                split_delimited(cells, delimiter)?
             };
             if self.strict && tokens.len() != fields.leaves {
                 return Err(self.attach_location_for_slice(
@@ -1730,12 +1520,9 @@ impl Decoder {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
             let mut tokens = TokenBuf::new();
-            if !self
-                .split_tabular_row_into(row_content, delimiter, &mut tokens)
-                .map_err(|err| {
-                    self.attach_location_for_slice(&line.line, line.idx, row_content, err)
-                })?
-            {
+            if !split_row(row_content, delimiter, &mut tokens).map_err(|err| {
+                self.attach_location_for_slice(&line.line, line.idx, row_content, err)
+            })? {
                 drop(tokens);
                 stream.push_back(line);
                 return Ok(rows);
@@ -1923,6 +1710,70 @@ impl Structure {
 fn split_key_value(line: &str) -> Result<Option<(&str, &str)>> {
     let colon = find_unquoted(line, b':', b':')?;
     Ok(colon.map(|at| (&line[..at], &line[at + 1..])))
+}
+
+/// Splits the values of an inline array or keyed row at each delimiter outside quotes.
+fn split_delimited(input: &str, delimiter: char) -> Result<TokenBuf<'_>> {
+    let mut tokens = TokenBuf::new();
+    split_cells(input, delimiter as u8, delimiter as u8, &mut tokens)?;
+    Ok(tokens)
+}
+
+/// Splits a table row like `split_delimited`. Returns false if it is no row, because a
+/// colon outside quotes comes before the first delimiter.
+fn split_row<'a>(row: &'a str, delimiter: char, cells: &mut TokenBuf<'a>) -> Result<bool> {
+    split_cells(row, delimiter as u8, b':', cells)
+}
+
+/// Returns false if `stop` is found outside quotes before the first delimiter.
+fn split_cells<'a>(
+    input: &'a str,
+    delimiter: u8,
+    mut stop: u8,
+    cells: &mut TokenBuf<'a>,
+) -> Result<bool> {
+    cells.clear();
+    let bytes = input.as_bytes();
+    let mut accepted = true;
+    let mut start = 0;
+    if memchr(b'"', bytes).is_none() {
+        if memchr2(delimiter, stop, bytes).is_some_and(|at| bytes[at] != delimiter) {
+            return Ok(false);
+        }
+        for at in memchr_iter(delimiter, bytes) {
+            cells.push(trim_ascii(&input[start..at]));
+            start = at + 1;
+        }
+    } else {
+        let mut at = 0;
+        while let Some(&byte) = bytes.get(at) {
+            // Quotes mostly start and end a cell, so look here before searching.
+            if byte != b'"' && byte != delimiter {
+                match memchr3(delimiter, stop, b'"', &bytes[at..]) {
+                    Some(offset) => at += offset,
+                    None => break,
+                }
+            }
+            if bytes[at] == b'"' {
+                at = skip_quoted(bytes, at + 1)
+                    .ok_or_else(|| Error::decode("unterminated string"))?;
+                continue;
+            }
+            if bytes[at] == delimiter {
+                cells.push(trim_ascii(&input[start..at]));
+                start = at + 1;
+            } else {
+                // Quotes after it must still be closed.
+                accepted = false;
+            }
+            stop = delimiter;
+            at += 1;
+        }
+    }
+    if start < bytes.len() || bytes.last() == Some(&delimiter) {
+        cells.push(trim_ascii(&input[start..]));
+    }
+    Ok(accepted)
 }
 
 /// Finds the first `a` or `b` outside quotes.

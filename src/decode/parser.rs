@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use memchr::{memchr, memchr2, memchr3, memchr_iter};
+use memchr::{memchr, memchr2};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -11,10 +11,9 @@ use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::scan::{scan_lines, ScanLine, ScanResult};
 use super::{
-    has_control_character, number_syntax, split_key_value, trim_ascii, NumberSyntax, Structure,
+    has_control_character, number_syntax, split_delimited, split_key_value, split_row, trim_ascii,
+    NumberSyntax, Structure, TokenBuf,
 };
-
-type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
 
 /// Up to this many distinct keys, comparing is cheaper than building a hash index.
 const LINEAR_KEYS: usize = 8;
@@ -230,7 +229,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             ));
         }
         let items = match header.inline {
-            Some(inline) => self.parse_inline_array(inline, header.delimiter, header.len)?,
+            Some(inline) => self.parse_inline_array(inline, header.delimiter)?,
             None => Vec::new(),
         };
         if self.strict && header.inline.is_none() && header.len > 0 {
@@ -242,13 +241,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok(self.push_array(&items))
     }
 
-    fn parse_inline_array(
-        &mut self,
-        inline: &'a str,
-        delimiter: char,
-        expected_len: usize,
-    ) -> Result<Vec<usize>> {
-        let tokens = self.split_delimited_with_capacity(inline, delimiter, expected_len)?;
+    fn parse_inline_array(&mut self, inline: &'a str, delimiter: char) -> Result<Vec<usize>> {
+        let tokens = split_delimited(inline, delimiter)?;
         let mut values = Vec::with_capacity(tokens.len());
         for token in tokens {
             if token.is_empty() {
@@ -291,7 +285,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             return Ok(ParsedArray { node_id, next_idx });
         }
         if let Some(inline) = header.inline {
-            let items = self.parse_inline_array(inline, header.delimiter, header.len)?;
+            let items = self.parse_inline_array(inline, header.delimiter)?;
             if self.strict && items.len() != header.len {
                 return Err(Error::decode("array length mismatch"));
             }
@@ -409,7 +403,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             let tokens = if cells.is_empty() {
                 TokenBuf::new()
             } else {
-                self.split_delimited(cells, delimiter)?
+                split_delimited(cells, delimiter)?
             };
             if self.strict && tokens.len() != leaf_count {
                 return Err(self.attach_location_for_slice(
@@ -535,8 +529,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             if delimiter != '\t' && row_content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            if !self
-                .split_tabular_row_into(row_content, delimiter, &mut tokens)
+            if !split_row(row_content, delimiter, &mut tokens)
                 .map_err(|err| self.attach_location_for_slice(scan, row_content, err))?
             {
                 return Ok((rows, idx));
@@ -1223,212 +1216,6 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             return Err(Error::decode("empty field name"));
         }
         Ok(result)
-    }
-
-    fn split_delimited<'c>(&self, input: &'c str, delimiter: char) -> Result<TokenBuf<'c>> {
-        self.split_delimited_with_capacity(input, delimiter, 0)
-    }
-
-    fn split_delimited_with_capacity<'c>(
-        &self,
-        input: &'c str,
-        delimiter: char,
-        expected_len: usize,
-    ) -> Result<TokenBuf<'c>> {
-        let _ = expected_len;
-        let mut tokens = TokenBuf::new();
-        self.split_delimited_into(input, delimiter, &mut tokens)?;
-        Ok(tokens)
-    }
-
-    fn split_delimited_into<'c>(
-        &self,
-        input: &'c str,
-        delimiter: char,
-        tokens: &mut TokenBuf<'c>,
-    ) -> Result<()> {
-        tokens.clear();
-        let bytes = input.as_bytes();
-        if memchr(b'"', bytes).is_none() {
-            let delim_byte = delimiter as u8;
-            let mut start = 0;
-            for idx in memchr_iter(delim_byte, bytes) {
-                let token = trim_ascii(&input[start..idx]);
-                tokens.push(token);
-                start = idx + 1;
-            }
-            if start < bytes.len() || input.ends_with(delimiter) {
-                let token = trim_ascii(&input[start..]);
-                tokens.push(token);
-            }
-            return Ok(());
-        }
-
-        let mut in_quotes = false;
-        let mut escape = false;
-        let delim_byte = delimiter as u8;
-        let mut start = 0;
-        let mut idx = 0;
-
-        while idx < bytes.len() {
-            if escape {
-                escape = false;
-                idx += 1;
-                continue;
-            }
-            if in_quotes {
-                match memchr2(b'\\', b'"', &bytes[idx..]) {
-                    Some(offset) => {
-                        let pos = idx + offset;
-                        match bytes[pos] {
-                            b'\\' => {
-                                escape = true;
-                                idx = pos + 1;
-                            }
-                            b'"' => {
-                                in_quotes = false;
-                                idx = pos + 1;
-                            }
-                            _ => unreachable!("memchr2 returned unexpected byte"),
-                        }
-                    }
-                    None => {
-                        idx = bytes.len();
-                    }
-                }
-                continue;
-            }
-            match memchr2(delim_byte, b'"', &bytes[idx..]) {
-                Some(offset) => {
-                    let pos = idx + offset;
-                    if bytes[pos] == b'"' {
-                        in_quotes = true;
-                        idx = pos + 1;
-                        continue;
-                    }
-                    let token = trim_ascii(&input[start..pos]);
-                    tokens.push(token);
-                    start = pos + 1;
-                    idx = start;
-                }
-                None => {
-                    break;
-                }
-            }
-        }
-
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-
-        if start < bytes.len() || input.ends_with(delimiter) {
-            let token = trim_ascii(&input[start..]);
-            tokens.push(token);
-        }
-        Ok(())
-    }
-
-    fn split_tabular_row_into<'c>(
-        &self,
-        input: &'c str,
-        delimiter: char,
-        tokens: &mut TokenBuf<'c>,
-    ) -> Result<bool> {
-        tokens.clear();
-        let bytes = input.as_bytes();
-        if memchr(b'"', bytes).is_none() {
-            let delim_byte = delimiter as u8;
-            if memchr2(delim_byte, b':', bytes).is_some_and(|i| bytes[i] == b':') {
-                return Ok(false);
-            }
-            let mut start = 0;
-            for idx in memchr_iter(delim_byte, bytes) {
-                let token = trim_ascii(&input[start..idx]);
-                tokens.push(token);
-                start = idx + 1;
-            }
-            if start < bytes.len() || input.ends_with(delimiter) {
-                let token = trim_ascii(&input[start..]);
-                tokens.push(token);
-            }
-            return Ok(true);
-        }
-
-        let mut in_quotes = false;
-        let mut escape = false;
-        let delim_byte = delimiter as u8;
-        let mut start = 0;
-        let mut idx = 0;
-        let mut saw_delim = false;
-        let mut colon_before_delim = false;
-
-        while idx < bytes.len() {
-            if escape {
-                escape = false;
-                idx += 1;
-                continue;
-            }
-            if in_quotes {
-                match memchr2(b'\\', b'"', &bytes[idx..]) {
-                    Some(offset) => {
-                        let pos = idx + offset;
-                        match bytes[pos] {
-                            b'\\' => {
-                                escape = true;
-                                idx = pos + 1;
-                            }
-                            b'"' => {
-                                in_quotes = false;
-                                idx = pos + 1;
-                            }
-                            _ => unreachable!("memchr2 returned unexpected byte"),
-                        }
-                    }
-                    None => {
-                        idx = bytes.len();
-                    }
-                }
-                continue;
-            }
-
-            match memchr3(delim_byte, b'"', b':', &bytes[idx..]) {
-                Some(offset) => {
-                    let pos = idx + offset;
-                    match bytes[pos] {
-                        b'"' => {
-                            in_quotes = true;
-                            idx = pos + 1;
-                        }
-                        b':' => {
-                            if !saw_delim {
-                                colon_before_delim = true;
-                            }
-                            idx = pos + 1;
-                        }
-                        _ => {
-                            let token = trim_ascii(&input[start..pos]);
-                            tokens.push(token);
-                            start = pos + 1;
-                            idx = start;
-                            saw_delim = true;
-                        }
-                    }
-                }
-                None => break,
-            }
-        }
-
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        if colon_before_delim {
-            return Ok(false);
-        }
-        if start < bytes.len() || input.ends_with(delimiter) {
-            let token = trim_ascii(&input[start..]);
-            tokens.push(token);
-        }
-        Ok(true)
     }
 
     /// Finds the next line with content. Every block that a blank line may end asks for
