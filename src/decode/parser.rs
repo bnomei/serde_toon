@@ -42,6 +42,8 @@ struct ArenaParser<'a, 'b> {
     last_key: usize,
     null_node: Option<usize>,
     empty_string_node: Option<usize>,
+    /// The pairs of every unfinished object, innermost last.
+    open_pairs: Vec<Pair>,
     validate: bool,
     /// The last blank line looked past, and the line with content after it.
     blank_run: Option<(usize, usize)>,
@@ -59,6 +61,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             last_key: 0,
             null_node: None,
             empty_string_node: None,
+            open_pairs: Vec::new(),
             validate,
             blank_run: None,
         }
@@ -127,7 +130,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             ));
         }
 
-        let (node_id, idx) = self.parse_object_block(&scan, 0, 0)?;
+        let (node_id, idx) = self.parse_object_block(&scan, 0, 0, None)?;
         if idx < scan.lines.len() {
             return Err(self.attach_location_for_line(
                 &scan,
@@ -441,7 +444,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 self.build_field_object(fields, &values, &mut cursor)
             };
             let key_id = self.intern_key(&key.value);
-            insert_pair(&mut pairs, &mut pair_index, key_id, value, self.strict)?;
+            insert_pair(&mut pairs, 0, &mut pair_index, key_id, value, self.strict)?;
             entries += 1;
             idx += 1;
         }
@@ -593,7 +596,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             let key = self.intern_key(&field.key.value);
             // Duplicate field names are rejected while parsing the header.
-            insert_pair(&mut pairs, &mut slots, key, value, false)
+            insert_pair(&mut pairs, 0, &mut slots, key, value, false)
                 .expect("non-strict insertion cannot fail");
         }
         self.push_object(&pairs)
@@ -705,28 +708,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             let parsed = self
                 .parse_array_from_header(&header, scan, idx, array_base_level)
                 .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
-            let mut pairs = Vec::new();
-            let mut pair_index = None;
-            let key_id = self.intern_key(&key.value);
-            insert_pair(
-                &mut pairs,
-                &mut pair_index,
-                key_id,
-                parsed.node_id,
-                self.strict,
-            )?;
-            let next_idx = self
-                .parse_object_block_into(
-                    scan,
-                    parsed.next_idx,
-                    item_level + 1,
-                    &mut pairs,
-                    &mut pair_index,
-                    true,
-                )
-                .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
-            let obj_node = self.push_object(&pairs);
-            return Ok((obj_node, next_idx));
+            let first = Pair {
+                key: self.intern_key(&key.value),
+                value: parsed.node_id,
+            };
+            return self
+                .parse_object_block(scan, parsed.next_idx, item_level + 1, Some(first))
+                .map_err(|err| self.attach_location_for_slice(scan, item_content, err));
         }
 
         if let LineContent::Field(key, value) = content {
@@ -750,16 +738,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         item_level: usize,
     ) -> Result<(usize, usize)> {
         let base_level = item_level + 1;
-        let mut pairs = Vec::new();
         let (key, value, idx) =
             self.parse_field(first_field, first_content, scan, idx, base_level)?;
-        pairs.push(Pair { key, value });
-        let mut pair_index = None;
-        let next_idx = self
-            .parse_object_block_into(scan, idx, base_level, &mut pairs, &mut pair_index, true)
-            .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?;
-        let obj_node = self.push_object(&pairs);
-        Ok((obj_node, next_idx))
+        self.parse_object_block(scan, idx, base_level, Some(Pair { key, value }))
+            .map_err(|err| self.attach_location_for_slice(scan, first_content, err))
     }
 
     /// Parses `key: value`, or `key:` and the object below it, which starts at `idx`.
@@ -780,7 +762,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let value = trim_ascii(value);
         if value.is_empty() {
             let (nested, next_idx) = self
-                .parse_object_block(scan, idx, level + 1)
+                .parse_object_block(scan, idx, level + 1, None)
                 .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
             return Ok((key_id, nested, next_idx));
         }
@@ -790,35 +772,18 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok((key_id, value_id, idx))
     }
 
+    /// Parses the fields at `base_level`, after the `first` one if a list item starts them.
     fn parse_object_block(
-        &mut self,
-        scan: &ScanResult,
-        idx: usize,
-        base_level: usize,
-    ) -> Result<(usize, usize)> {
-        let mut pairs = Vec::new();
-        let mut pair_index = None;
-        let next_idx = self.parse_object_block_into(
-            scan,
-            idx,
-            base_level,
-            &mut pairs,
-            &mut pair_index,
-            false,
-        )?;
-        let obj_node = self.push_object(&pairs);
-        Ok((obj_node, next_idx))
-    }
-
-    fn parse_object_block_into(
         &mut self,
         scan: &ScanResult,
         mut idx: usize,
         base_level: usize,
-        pairs: &mut Vec<Pair>,
-        pair_index: &mut Option<HashMap<usize, usize>>,
-        reject_internal_blank: bool,
-    ) -> Result<usize> {
+        first: Option<Pair>,
+    ) -> Result<(usize, usize)> {
+        let in_list_item = first.is_some();
+        let start = self.open_pairs.len();
+        self.open_pairs.extend(first);
+        let mut index = None;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
             if line.is_comment {
@@ -826,7 +791,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 continue;
             }
             if line.is_blank {
-                if self.strict && reject_internal_blank && !pairs.is_empty() {
+                if self.strict && in_list_item {
                     let next = self.next_content(scan, idx);
                     if scan
                         .lines
@@ -877,13 +842,27 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                         .parse_array_from_header(&header, scan, idx + 1, base_level)
                         .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
                     let key_id = self.intern_key(&key.value);
-                    insert_pair(pairs, pair_index, key_id, parsed.node_id, self.strict)?;
+                    insert_pair(
+                        &mut self.open_pairs,
+                        start,
+                        &mut index,
+                        key_id,
+                        parsed.node_id,
+                        self.strict,
+                    )?;
                     idx = parsed.next_idx;
                 }
                 LineContent::Field(key, value) => {
                     let (key_id, value_id, next_idx) =
                         self.parse_field((key, value), content, scan, idx + 1, base_level)?;
-                    insert_pair(pairs, pair_index, key_id, value_id, self.strict)?;
+                    insert_pair(
+                        &mut self.open_pairs,
+                        start,
+                        &mut index,
+                        key_id,
+                        value_id,
+                        self.strict,
+                    )?;
                     idx = next_idx;
                 }
                 LineContent::Other => {
@@ -895,7 +874,11 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 }
             }
         }
-        Ok(idx)
+        let node = self.push_node(NodeKind::Object, NodeData::None);
+        self.arena.nodes[node].first_child = self.arena.pairs.len();
+        self.arena.nodes[node].child_len = self.open_pairs.len() - start;
+        self.arena.pairs.extend(self.open_pairs.drain(start..));
+        Ok((node, idx))
     }
 
     fn parse_value_token(&mut self, token: &str) -> Result<usize> {
@@ -1505,8 +1488,10 @@ fn is_number_token(token: &str) -> bool {
     }
 }
 
+/// Adds a pair to the object whose pairs begin at `start`.
 fn insert_pair(
     pairs: &mut Vec<Pair>,
+    start: usize,
     pair_index: &mut Option<HashMap<usize, usize>>,
     key: usize,
     value: usize,
@@ -1515,7 +1500,10 @@ fn insert_pair(
     const LINEAR_LIMIT: usize = 8;
     let existing = match pair_index.as_ref() {
         Some(index) => index.get(&key).copied(),
-        None => pairs.iter().position(|pair| pair.key == key),
+        None => pairs[start..]
+            .iter()
+            .position(|pair| pair.key == key)
+            .map(|at| start + at),
     };
     if let Some(idx) = existing {
         if reject_duplicate {
@@ -1528,11 +1516,12 @@ fn insert_pair(
     pairs.push(Pair { key, value });
     if let Some(index) = pair_index {
         index.insert(key, idx);
-    } else if pairs.len() > LINEAR_LIMIT {
+    } else if pairs.len() - start > LINEAR_LIMIT {
         *pair_index = Some(
             pairs
                 .iter()
                 .enumerate()
+                .skip(start)
                 .map(|(i, pair)| (pair.key, i))
                 .collect(),
         );
