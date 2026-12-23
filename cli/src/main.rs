@@ -137,20 +137,20 @@ fn write_toon(
 
 fn run_decode(args: &Args, input_source: &InputSource) -> Result<(), Box<dyn Error>> {
     let reader = open_input_reader(input_source)?;
-    // The process ends after writing, so freeing the tree node by node is wasted work.
-    let value = ManuallyDrop::new(decode_value_from_reader(args, reader)?);
-    run_decode_value(args, &value, input_source)
+    run_decode_value(args, decode_value_from_reader(args, reader)?, input_source)
 }
 
 fn run_decode_value(
     args: &Args,
-    value: &Value,
+    value: Value,
     input_source: &InputSource,
 ) -> Result<(), Box<dyn Error>> {
+    // The process ends after writing, so freeing the tree node by node is wasted work.
+    let value = ManuallyDrop::new(value);
     let output_target = OutputTarget::from_arg(args.output.as_deref());
 
     with_output_writer(output_target.path(), |writer| {
-        write_json(writer, value, args.indent)
+        write_json(writer, &value, args.indent)
     })?;
     if let OutputTarget::File(path) = &output_target {
         report_status(Mode::Decode, input_source, path);
@@ -164,12 +164,12 @@ fn run_auto_detect(args: &Args, input_source: &InputSource) -> Result<(), Box<dy
         AutoDetectKind::Json => match encode_json(args, &input) {
             Ok(toon) => write_toon(args, &input, &toon, input_source),
             Err(json_err) => match decode_value_from_str(args, &input) {
-                Ok(value) => run_decode_value(args, &value, input_source),
+                Ok(value) => run_decode_value(args, value, input_source),
                 Err(toon_err) => Err(auto_detect_error(json_err, toon_err)),
             },
         },
         AutoDetectKind::Toon => match decode_value_from_str(args, &input) {
-            Ok(value) => run_decode_value(args, &value, input_source),
+            Ok(value) => run_decode_value(args, value, input_source),
             Err(toon_err) => match encode_json(args, &input) {
                 Ok(toon) => write_toon(args, &input, &toon, input_source),
                 Err(json_err) => Err(auto_detect_error(json_err, toon_err)),
