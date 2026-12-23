@@ -264,8 +264,7 @@ pub fn decode_to_value(input: &str) -> Result<Value> {
 }
 
 pub fn decode_to_value_with_options(input: &str, options: &DecodeOptions) -> Result<Value> {
-    let value = decode::from_str_value(input, options)?;
-    Ok(canonicalize_numbers(value))
+    decode::from_str_canonical(input, options)
 }
 
 pub fn decode_to_value_auto<S: AsRef<str>>(input: S) -> Result<Value> {
@@ -443,38 +442,40 @@ fn canonicalize_numbers_in_place(value: &mut Value) {
                 canonicalize_numbers_in_place(item);
             }
         }
-        Value::Number(number) => {
-            // Rebuild integers: arbitrary_precision can store a spelling such as "-0".
-            if let Some(integer) = number.as_i64() {
-                *number = integer.into();
-                return;
-            }
-            if let Some(integer) = number.as_u64() {
-                *number = integer.into();
-                return;
-            }
-            // Below 2^53 an integral float has one exact integer. From 1e-5 to 1e16 any
-            // other float already prints as a plain decimal.
-            const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
-            if let Some(float) = number.as_f64() {
-                if float.abs() <= MAX_EXACT && float.fract() == 0.0 {
-                    *number = (float as i64).into();
-                    return;
-                }
-                if (1e-5..1e16).contains(&float.abs()) && float.fract() != 0.0 {
-                    // Rebuild it too: arbitrary_precision keeps spellings such as "1.50".
-                    if let Some(canonical) = serde_json::Number::from_f64(float) {
-                        *number = canonical;
-                    }
-                    return;
-                }
-            }
-            let canonical = crate::num::number::format_json_number(number);
-            if let Ok(Value::Number(parsed)) = serde_json::from_str::<Value>(&canonical) {
-                *number = parsed;
-            }
-        }
+        Value::Number(number) => canonicalize_number(number),
         _ => {}
+    }
+}
+
+fn canonicalize_number(number: &mut serde_json::Number) {
+    // Rebuild integers: arbitrary_precision can store a spelling such as "-0".
+    if let Some(integer) = number.as_i64() {
+        *number = integer.into();
+        return;
+    }
+    if let Some(integer) = number.as_u64() {
+        *number = integer.into();
+        return;
+    }
+    // Below 2^53 an integral float has one exact integer. From 1e-5 to 1e16 any
+    // other float already prints as a plain decimal.
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    if let Some(float) = number.as_f64() {
+        if float.abs() <= MAX_EXACT && float.fract() == 0.0 {
+            *number = (float as i64).into();
+            return;
+        }
+        if (1e-5..1e16).contains(&float.abs()) && float.fract() != 0.0 {
+            // Rebuild it too: arbitrary_precision keeps spellings such as "1.50".
+            if let Some(canonical) = serde_json::Number::from_f64(float) {
+                *number = canonical;
+            }
+            return;
+        }
+    }
+    let canonical = crate::num::number::format_json_number(number);
+    if let Ok(Value::Number(parsed)) = serde_json::from_str::<Value>(&canonical) {
+        *number = parsed;
     }
 }
 
