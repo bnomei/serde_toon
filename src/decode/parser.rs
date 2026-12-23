@@ -650,6 +650,22 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Some((node, end))
     }
 
+    /// Reads the cell at `at` if it is `true`, `false` or `null` with nothing after it.
+    #[inline]
+    fn read_word_cell(&mut self, bytes: &[u8], at: usize, delimiter: u8) -> Option<(usize, usize)> {
+        let end = at + if bytes[at] == b'f' { 5 } else { 4 };
+        if bytes.get(end).is_some_and(|&byte| byte != delimiter) {
+            return None;
+        }
+        let node = match bytes.get(at..end)? {
+            b"true" => self.push_bool(true),
+            b"false" => self.push_bool(false),
+            b"null" => self.null_node(),
+            _ => return None,
+        };
+        Some((node, end))
+    }
+
     #[inline]
     fn try_read_cells(
         &mut self,
@@ -692,7 +708,12 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     at += 1;
                 }
                 id
-            } else if let Some((id, end)) = self.read_number_cell(bytes, at, delimiter) {
+            } else if let Some((id, end)) = match first {
+                // One range, because a branch on the sign would be hard to predict.
+                b'-'..=b'9' => self.read_number_cell(bytes, at, delimiter),
+                b't' | b'f' | b'n' => self.read_word_cell(bytes, at, delimiter),
+                _ => None,
+            } {
                 at = end;
                 id
             } else {
@@ -702,8 +723,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     end -= 1;
                 }
                 let token = &input[begin..end];
-                match first {
-                    b'0'..=b'9' | b'-' | b't' | b'f' | b'n' => {
+                match (first, token) {
+                    (b'0'..=b'9' | b'-', _) | (_, "true" | "false" | "null") => {
                         self.parse_value_token_trimmed(token).ok()?
                     }
                     _ => self.push_span(NodeKind::String, Span { start: begin, end }),
@@ -1115,6 +1136,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             _ => {}
         }
         let span = self.span_for(token);
+        if !matches!(token.as_bytes()[0], b'0'..=b'9' | b'-') {
+            return Ok(self.push_span(NodeKind::String, span));
+        }
         let (value, end) = read_digits(token.as_bytes(), 0);
         if end == token.len() && is_bounded_uint(token.as_bytes()) {
             return Ok(self.push_uint(value, span));
