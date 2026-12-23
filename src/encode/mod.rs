@@ -20,6 +20,8 @@ const WRITE_CHUNK: usize = 8 * 1024;
 const SHORT_OUTPUT: usize = 1024;
 /// A larger `SCRATCH` is not kept.
 const MAX_SCRATCH: usize = 64 * 1024;
+/// A line break and the indentation of all but very deep lines.
+const LINE_START: &[u8; 33] = b"\n                                ";
 
 thread_local! {
     static SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
@@ -483,12 +485,24 @@ impl<'d, S: Sink> Encoder<'d, S> {
         let names: Vec<usize> = first
             .map(|(key, _)| key.expect("a row is an object"))
             .collect();
+        // Rows of the same shape have the first row's keys in order.
+        let shape = |row| match self.node(row) {
+            Node::Object { shape, .. } => shape,
+            _ => 0,
+        };
+        let first_shape = shape(rows[0]);
         let mut positions = None;
         let mut cells = vec![0; rows.len() * columns];
         for (&row, cells) in rows.iter().zip(cells.chunks_exact_mut(columns)) {
             let entries = self.children(row);
             if entries.left != columns {
                 return None;
+            }
+            if first_shape != 0 && shape(row) == first_shape {
+                for (cell, (_, value)) in cells.iter_mut().zip(entries) {
+                    *cell = value;
+                }
+                continue;
             }
             for (index, (key, value)) in entries.enumerate() {
                 let key = self.document.string(key?);
@@ -569,16 +583,20 @@ impl<'d, S: Sink> Encoder<'d, S> {
     }
 
     fn append_key(&mut self, at: usize) {
-        let key = self.document.string(at);
-        if matches!(
-            self.node(at),
-            Node::Key {
-                needs_quotes: false,
-                ..
-            }
-        ) {
-            self.out.extend_from_slice(key.as_bytes());
+        let Node::Key {
+            start,
+            len,
+            needs_quotes,
+        } = self.node(at)
+        else {
+            unreachable!("node {at} is not a key");
+        };
+        if !needs_quotes {
+            // Copying bytes spares `string`'s character boundary checks.
+            self.out
+                .extend_from_slice(&self.document.text.as_bytes()[start..start + len]);
         } else {
+            let key = self.document.string(at);
             self.out.push(b'"');
             escape_string_into_bytes(&mut self.out, key);
             self.out.push(b'"');
@@ -596,7 +614,9 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 .out
                 .extend_from_slice(itoa::Buffer::new().format(value).as_bytes()),
             Node::Float(value) => append_f64(&mut self.out, value),
-            Node::String { .. } => self.append_string(self.document.string(at)),
+            Node::String { start, len } => {
+                self.append_string(&self.document.text[start..start + len]);
+            }
             Node::Null | Node::Key { .. } | Node::Array { .. } | Node::Object { .. } => {
                 self.out.extend_from_slice(b"null");
             }
@@ -629,14 +649,18 @@ impl<'d, S: Sink> Encoder<'d, S> {
     }
 
     fn start_line(&mut self, level: usize, marked: bool) {
-        if self.has_lines {
-            self.out.push(b'\n');
-        }
-        self.has_lines = true;
         let indent = level
             .checked_mul(self.indent_size)
             .expect("capacity overflow");
-        self.out.resize(self.out.len() + indent, b' ');
+        if self.has_lines && (1..LINE_START.len()).contains(&indent) {
+            self.out.extend_from_slice(&LINE_START[..=indent]);
+        } else {
+            if self.has_lines {
+                self.out.push(b'\n');
+            }
+            self.has_lines = true;
+            self.out.resize(self.out.len() + indent, b' ');
+        }
         if marked {
             self.out.extend_from_slice(b"- ");
         }

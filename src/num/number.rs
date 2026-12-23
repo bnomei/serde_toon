@@ -42,13 +42,18 @@ pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
     }
     let mut buffer = zmij::Buffer::new();
     let raw = buffer.format_finite(value);
+    let bytes = raw.as_bytes();
     // These are the shortest digits, so ".0" is the only trailing zero there can be.
-    if let Some(integer) = raw.strip_suffix(".0") {
-        out.extend_bytes(integer.as_bytes());
-    } else if raw.contains('e') {
-        expand_exponent_into(out, raw);
+    if let Some(integer) = bytes.strip_suffix(b".0") {
+        out.extend_bytes(integer);
     } else {
-        out.extend_bytes(raw.as_bytes());
+        // An exponent has at most a sign and three digits.
+        match bytes {
+            [.., b'e', _] | [.., b'e', _, _] | [.., b'e', _, _, _] | [.., b'e', _, _, _, _] => {
+                expand_exponent_into(out, raw)
+            }
+            _ => out.extend_bytes(bytes),
+        }
     }
 }
 

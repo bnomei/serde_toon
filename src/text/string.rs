@@ -149,7 +149,8 @@ pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
             b'0' if bytes.get(1).is_some_and(u8::is_ascii_digit) => true,
             b'0'..=b'9' | b'+' => is_numeric_like(value),
             b't' | b'f' | b'n' => is_keyword(value),
-            _ => value.starts_with('\u{feff}'),
+            0xEF => value.starts_with('\u{feff}'),
+            _ => false,
         };
     (needs_quote, false)
 }
