@@ -1470,8 +1470,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             let Some((_, next)) = lines.peek() else {
                 break;
             };
-            let started = &open[..open.len().saturating_sub(1)];
-            for &(level, candidate) in started {
+            // The next line closes every header that it does not belong to, and other lines
+            // never matter again, so look at each line once.
+            let started = open.len().saturating_sub(1);
+            for (level, candidate) in open.drain(..started) {
                 if next.level() > level
                     && matches!(self.parse_array_header(candidate), Ok(Some(header)) if header.inline.is_none())
                 {
