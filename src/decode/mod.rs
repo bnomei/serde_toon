@@ -220,9 +220,8 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
                     items.push(arena_to_value(arena, child)?);
                     continue;
                 }
-                // Cloning a map copies its index, so equal rows hash their keys once.
                 let mut map = match &layout {
-                    Some(layout) => layout.clone(),
+                    Some(layout) => copy_layout(layout),
                     None if children.len() - index < MIN_LAYOUT_ROWS => {
                         items.push(arena_to_value(arena, child)?);
                         continue;
@@ -232,7 +231,7 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
                         for pair in pairs {
                             map.insert(object_key(arena, pair)?.to_string(), Value::Null);
                         }
-                        layout.insert(map).clone()
+                        copy_layout(layout.insert(map))
                     }
                 };
                 for (value, pair) in map.values_mut().zip(pairs) {
@@ -251,6 +250,14 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
             Ok(Value::Object(map))
         }
     }
+}
+
+/// Copies a map with its index, so that equal rows hash their keys once. `clone` would
+/// also give every row as many entries as its index has room for.
+fn copy_layout(layout: &Map<String, Value>) -> Map<String, Value> {
+    let mut row = Map::with_capacity(layout.len());
+    row.clone_from(layout);
+    row
 }
 
 /// Converts a token that the parser accepted as a number.
@@ -847,7 +854,7 @@ impl Decoder {
     ) -> Result<Map<String, Value>> {
         let unique = fields.row.len() == fields.entries.len();
         if unique && cells.len() >= fields.leaves {
-            let mut row = fields.row.clone();
+            let mut row = copy_layout(&fields.row);
             for (value, field) in row.values_mut().zip(&fields.entries) {
                 if let Some(children) = &field.children {
                     *value = Value::Object(Self::fill_row(children, cells)?);
