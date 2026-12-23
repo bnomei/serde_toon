@@ -40,19 +40,16 @@ pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
         out.push_byte(b'0');
         return;
     }
-    let mut buffer = ryu::Buffer::new();
-    let raw = buffer.format(value);
-    let start = out.len();
-    if raw
-        .as_bytes()
-        .iter()
-        .any(|byte| *byte == b'e' || *byte == b'E')
-    {
+    let mut buffer = zmij::Buffer::new();
+    let raw = buffer.format_finite(value);
+    // These are the shortest digits, so ".0" is the only trailing zero there can be.
+    if let Some(integer) = raw.strip_suffix(".0") {
+        out.extend_bytes(integer.as_bytes());
+    } else if raw.contains('e') {
         expand_exponent_into(out, raw);
     } else {
         out.extend_bytes(raw.as_bytes());
     }
-    trim_number_bytes_in_place(out, start);
 }
 
 fn expand_exponent_into<B: ByteSink>(out: &mut B, raw: &str) {
@@ -135,41 +132,4 @@ fn expand_exponent_into<B: ByteSink>(out: &mut B, raw: &str) {
     out.extend_bytes(&digits[..new_pos]);
     out.push_byte(b'.');
     out.extend_bytes(&digits[new_pos..]);
-}
-
-fn trim_number_bytes_in_place<B: ByteSink>(out: &mut B, start: usize) {
-    let mut dot = None;
-    for (idx, byte) in out.as_slice()[start..].iter().enumerate() {
-        if *byte == b'.' {
-            dot = Some(start + idx);
-            break;
-        }
-    }
-    if let Some(dot_pos) = dot {
-        let mut end = out.len();
-        while end > dot_pos + 1 && out.as_slice()[end - 1] == b'0' {
-            end -= 1;
-        }
-        if end != out.len() {
-            out.truncate(end);
-        }
-        if out.last_byte() == Some(b'.') {
-            out.pop_byte();
-        }
-    }
-
-    let mut all_zero = true;
-    for &byte in &out.as_slice()[start..] {
-        if byte == b'-' || byte == b'.' {
-            continue;
-        }
-        if byte != b'0' {
-            all_zero = false;
-            break;
-        }
-    }
-    if all_zero {
-        out.truncate(start);
-        out.push_byte(b'0');
-    }
 }

@@ -533,12 +533,12 @@ version = "0.3.0"
 dependencies = [
  "itoa",
  "memchr",
- "ryu",
  "serde",
  "serde_json",
  "smallvec",
  "smol_str",
  "thiserror",
+ "zmij",
 ]
 
 [[package]]

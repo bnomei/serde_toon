@@ -26,7 +26,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
 thiserror = "2.0.21"
 itoa = "1.0.19"
-ryu = "1.0.23"
+zmij = "1.0.23"
 rayon = { version = "1.12.0", optional = true }
 memchr = "2.8.4"
 smallvec = "1.16.6"
