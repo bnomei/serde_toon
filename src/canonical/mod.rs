@@ -15,5 +15,5 @@ pub fn encode_canonical(value: &Value, profile: CanonicalProfile) -> Result<Stri
             CanonicalDelimiter::Pipe => Delimiter::Pipe,
         },
     };
-    encode::to_string(value, &options)
+    encode::value_to_string(value, &options)
 }

@@ -31,7 +31,7 @@ pub fn append_json_number_bytes<B: ByteSink>(out: &mut B, number: &Number) {
     out.extend_bytes(b"null");
 }
 
-fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
+pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
     if !value.is_finite() {
         out.extend_bytes(b"null");
         return;
