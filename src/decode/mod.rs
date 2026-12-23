@@ -6,7 +6,7 @@ mod serde;
 use std::any::TypeId;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, ErrorKind, Read};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 
@@ -791,34 +791,30 @@ impl Decoder {
     }
 
     fn build_line_parts(&self, line: &str) -> Result<Option<(usize, usize, usize)>> {
-        let spaces = line.bytes().take_while(|&byte| byte == b' ').count();
-        let possible_tsv = spaces > 0
-            && spaces.is_multiple_of(self.indent_size)
-            && line.as_bytes().get(spaces) == Some(&b'\t');
-        if is_blank_line(line) && !possible_tsv {
-            return Ok(None);
-        }
-        let mut indent_columns: usize = 0;
-        let mut indent_chars: usize = 0;
-        for &byte in line.as_bytes() {
-            match byte {
-                b' ' => {
-                    indent_columns += 1;
+        let bytes = line.as_bytes();
+        let spaces = bytes.iter().take_while(|&&byte| byte == b' ').count();
+        let mut indent_columns = spaces;
+        let mut indent_chars = spaces;
+        match bytes.get(spaces) {
+            None => return Ok(None),
+            // Leave possible empty TSV cells for the scope-aware parser.
+            Some(b'\t') if spaces == 0 || !spaces.is_multiple_of(self.indent_size) => {
+                if is_blank_line(line) {
+                    return Ok(None);
+                }
+                if self.strict {
+                    return Err(Error::decode("tabs not allowed in indentation"));
+                }
+                for &byte in &bytes[spaces..] {
+                    indent_columns = match byte {
+                        b' ' => indent_columns + 1,
+                        b'\t' => indent_columns.saturating_add(self.indent_size),
+                        _ => break,
+                    };
                     indent_chars += 1;
                 }
-                b'\t' => {
-                    // Leave possible empty TSV cells for the scope-aware parser.
-                    if possible_tsv && indent_chars == spaces {
-                        break;
-                    }
-                    if self.strict {
-                        return Err(Error::decode("tabs not allowed in indentation"));
-                    }
-                    indent_columns = indent_columns.saturating_add(self.indent_size);
-                    indent_chars += 1;
-                }
-                _ => break,
             }
+            Some(_) => {}
         }
         if self.strict && !indent_columns.is_multiple_of(self.indent_size) {
             return Err(Error::decode("invalid indentation"));
@@ -1126,6 +1122,29 @@ struct StreamLine {
     line: Line,
 }
 
+/// `BufRead::read_line` with a vectorized search.
+fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+    let mut bytes = std::mem::take(line).into_bytes();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let end = memchr(b'\n', available);
+        let used = end.map_or(available.len(), |at| at + 1);
+        bytes.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if end.is_some() || used == 0 {
+            break;
+        }
+    }
+    *line = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+    })?;
+    Ok(line.len())
+}
+
 struct LineStream<R: BufRead> {
     reader: R,
     /// The next line is read into this. Finished lines give their text back.
@@ -1160,9 +1179,7 @@ impl<R: BufRead> LineStream<R> {
         }
         let mut text = std::mem::take(&mut self.buffer);
         text.clear();
-        let read = self
-            .reader
-            .read_line(&mut text)
+        let read = read_line(&mut self.reader, &mut text)
             .map_err(|err| Error::decode_with_source(format!("read failed: {err}"), err))?;
         if read == 0 {
             return Ok(None);
