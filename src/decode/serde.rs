@@ -446,6 +446,10 @@ where
         let mut de = ArenaDeserializer::new(self.arena, node_index);
         seed.deserialize(&mut de).map(Some)
     }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len - self.index)
+    }
 }
 
 struct ObjectAccess<'a> {
@@ -503,6 +507,10 @@ where
         self.index += 1;
         let mut de = ArenaDeserializer::new(self.arena, pair.value);
         seed.deserialize(&mut de)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len - self.index)
     }
 }
 
