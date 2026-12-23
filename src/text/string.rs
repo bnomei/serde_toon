@@ -86,6 +86,8 @@ const ESCAPE: u8 = 1;
 const STRUCTURE: u8 = 2;
 const COMMA: u8 = 4;
 const PIPE: u8 = 8;
+/// May appear in a key without quotes.
+const KEY: u8 = 16;
 
 const CLASS: [u8; 256] = {
     let mut table = [0; 256];
@@ -103,6 +105,15 @@ const CLASS: [u8; 256] = {
     table[b':' as usize] = STRUCTURE;
     table[b',' as usize] = COMMA;
     table[b'|' as usize] = PIPE;
+    table[b'_' as usize] = KEY;
+    table[b'.' as usize] = KEY;
+    let mut byte = 0;
+    while byte < 128 {
+        if (byte as u8).is_ascii_alphanumeric() {
+            table[byte] = KEY;
+        }
+        byte += 1;
+    }
     table
 };
 
@@ -216,16 +227,12 @@ fn find_escape(bytes: &[u8]) -> Option<usize> {
 
 pub fn is_canonical_unquoted_key(key: &str) -> bool {
     let bytes = key.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let first = bytes[0];
-    if !first.is_ascii_alphabetic() && first != b'_' {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+    let starts_well = matches!(bytes, [first, ..] if first.is_ascii_alphabetic() || *first == b'_');
+    starts_well
+        && bytes
+            .iter()
+            .fold(KEY, |classes, &byte| classes & CLASS[byte as usize])
+            != 0
 }
 
 /// Equal keys have equal tags. Different keys mostly differ in length or in their last bytes.
