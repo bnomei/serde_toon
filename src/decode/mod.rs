@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::arena::{ArenaView, NodeData, NodeKind};
+use crate::arena::{ArenaView, NodeData, NodeKind, Pair};
 use crate::{DecodeOptions, Error, Indent, Location, Result};
 
 #[cfg(feature = "parallel")]
@@ -23,6 +23,9 @@ use rayon::prelude::*;
 
 #[cfg(feature = "parallel")]
 const PARALLEL_ARRAY_MIN_ITEMS: usize = 64;
+
+/// A shared map layout costs one extra map, so use it only for this many rows or more.
+const MIN_LAYOUT_ROWS: usize = 3;
 
 pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Result<T> {
     let mut arena = pool::take_arena(input);
@@ -153,24 +156,63 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
             _ => Err(Error::decode("invalid number payload")),
         },
         NodeKind::Array => {
-            let mut items = Vec::with_capacity(node.child_len);
-            for &child in arena.children(node) {
-                items.push(arena_to_value(arena, child)?);
+            let children = arena.children(node);
+            let mut items = Vec::with_capacity(children.len());
+            let mut layout: Option<Map<String, Value>> = None;
+            let mut previous: &[Pair] = &[];
+            for (index, &child) in children.iter().enumerate() {
+                let row = &arena.nodes[child];
+                if row.kind != NodeKind::Object {
+                    items.push(arena_to_value(arena, child)?);
+                    continue;
+                }
+                let pairs = arena.pairs(row);
+                let same_keys = !pairs.is_empty()
+                    && pairs.len() == previous.len()
+                    && pairs.iter().zip(previous).all(|(a, b)| a.key == b.key);
+                previous = pairs;
+                if !same_keys {
+                    layout = None;
+                    items.push(arena_to_value(arena, child)?);
+                    continue;
+                }
+                // Cloning a map copies its index, so equal rows hash their keys once.
+                let mut map = match &layout {
+                    Some(layout) => layout.clone(),
+                    None if children.len() - index < MIN_LAYOUT_ROWS => {
+                        items.push(arena_to_value(arena, child)?);
+                        continue;
+                    }
+                    None => {
+                        let mut map = Map::with_capacity(pairs.len());
+                        for pair in pairs {
+                            map.insert(object_key(arena, pair)?.to_string(), Value::Null);
+                        }
+                        layout.insert(map).clone()
+                    }
+                };
+                for (value, pair) in map.values_mut().zip(pairs) {
+                    *value = arena_to_value(arena, pair.value)?;
+                }
+                items.push(Value::Object(map));
             }
             Ok(Value::Array(items))
         }
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);
             for pair in arena.pairs(node) {
-                let key = arena
-                    .get_key(pair.key)
-                    .ok_or_else(|| Error::decode("invalid object key"))?;
                 let value = arena_to_value(arena, pair.value)?;
-                map.insert(key.to_string(), value);
+                map.insert(object_key(arena, pair)?.to_string(), value);
             }
             Ok(Value::Object(map))
         }
     }
+}
+
+fn object_key<'a>(arena: &'a ArenaView<'_>, pair: &Pair) -> Result<&'a str> {
+    arena
+        .get_key(pair.key)
+        .ok_or_else(|| Error::decode("invalid object key"))
 }
 
 struct Decoder {
