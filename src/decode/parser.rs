@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::{size_of, take};
+use std::ops::Range;
 
 use memchr::{memchr, memchr2};
 use smallvec::SmallVec;
@@ -383,8 +384,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         expected_len: usize,
     ) -> Result<(usize, usize)> {
         let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
-        let mut flat_row = (self.strict && fields.iter().all(|field| field.children.is_empty()))
-            .then(SmallVec::<[Pair; 16]>::new);
+        let mut plan = RowPlan::default();
         let start = self.lists.open_pairs.len();
         let mut pair_index = None;
         let mut entries = 0;
@@ -463,22 +463,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     self.parse_value_token_trimmed(token)?
                 });
             }
-            let value = if let Some(row) = &mut flat_row {
-                if row.is_empty() {
-                    // Strict field names are unique. Intern only after the first row parses.
-                    row.extend(fields.iter().zip(&values).map(|(field, &value)| Pair {
-                        key: self.intern_key(&field.key.value),
-                        value,
-                    }));
-                } else {
-                    for (pair, &value) in row.iter_mut().zip(&values) {
-                        pair.value = value;
-                    }
-                }
-                self.push_object(row)
+            if self.strict && plan.objects.is_empty() {
+                self.plan_object(fields, &mut plan, &mut 0);
+            }
+            let value = if self.strict {
+                self.push_row(&plan, &values)
             } else {
-                let mut cursor = 0;
-                self.build_field_object(fields, &values, &mut cursor)
+                self.build_field_object(fields, &values, &mut 0)
             };
             let key_id = self.intern_key(&key.value);
             insert_pair(
@@ -512,16 +503,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let mut tokens = TokenBuf::with_capacity(fields.len());
         let mut value_ids: SmallVec<[usize; 16]> = SmallVec::with_capacity(fields.len());
         let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
-        // Strict headers have already rejected duplicate fields. Intern a flat
-        // table's keys once instead of rebuilding the same lookup for every row.
-        let flat_keys: Option<SmallVec<[usize; 16]>> =
-            (self.strict && fields.iter().all(|field| field.children.is_empty())).then(|| {
-                fields
-                    .iter()
-                    .map(|field| self.intern_key(&field.key.value))
-                    .collect()
-            });
-        let mut flat_pairs: SmallVec<[Pair; 16]> = SmallVec::new();
+        let mut plan = RowPlan::default();
         let mut row_level = None;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
@@ -561,6 +543,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     ));
                 }
                 row_level = Some(level);
+                if self.strict {
+                    self.plan_object(fields, &mut plan, &mut 0);
+                }
             }
             let row_level = row_level.unwrap();
             if level < row_level {
@@ -602,22 +587,63 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 };
                 value_ids.push(value_id);
             }
-            let row_node = if let Some(keys) = &flat_keys {
-                flat_pairs.clear();
-                flat_pairs.extend(
-                    keys.iter()
-                        .zip(&value_ids)
-                        .map(|(&key, &value)| Pair { key, value }),
-                );
-                self.push_object(&flat_pairs)
+            let row_node = if self.strict {
+                self.push_row(&plan, &value_ids)
             } else {
-                let mut cursor = 0;
-                self.build_field_object(fields, &value_ids, &mut cursor)
+                self.build_field_object(fields, &value_ids, &mut 0)
             };
             self.arena.children.push(row_node);
             idx += 1;
         }
         Ok(idx)
+    }
+
+    /// Adds the object with these fields to `plan`. `cells` counts the cells before it.
+    /// Strict headers have already rejected duplicate fields.
+    fn plan_object(
+        &mut self,
+        fields: &[FieldEntry],
+        plan: &mut RowPlan,
+        cells: &mut usize,
+    ) -> usize {
+        let object = plan.objects.len();
+        let start = plan.fields.len();
+        let end = start + fields.len();
+        plan.objects.push(start..end);
+        plan.fields.resize(end, (0, Source::Cell(0)));
+        for (at, field) in (start..).zip(fields) {
+            let key = self.intern_key(&field.key.value);
+            let source = if field.children.is_empty() {
+                *cells += 1;
+                Source::Cell(*cells - 1)
+            } else {
+                Source::Object(self.plan_object(&field.children, plan, cells))
+            };
+            plan.fields[at] = (key, source);
+        }
+        object
+    }
+
+    /// Adds the objects of a row that has a value for every cell.
+    fn push_row(&mut self, plan: &RowPlan, values: &[usize]) -> usize {
+        let row = self.arena.nodes.len();
+        let first_pair = self.arena.pairs.len();
+        let pairs = plan.fields.iter().map(|&(key, source)| Pair {
+            key,
+            value: match source {
+                Source::Cell(at) => values[at],
+                Source::Object(at) => row + at,
+            },
+        });
+        self.arena.pairs.extend(pairs);
+        let objects = plan.objects.iter().map(|fields| Node {
+            kind: NodeKind::Object,
+            data: NodeData::None,
+            first_child: first_pair + fields.start,
+            child_len: fields.len(),
+        });
+        self.arena.nodes.extend(objects);
+        row
     }
 
     fn build_field_object(
@@ -1562,6 +1588,21 @@ enum LineContent<'a> {
     /// A field whose key is already interned.
     Known(usize, &'a str),
     Other,
+}
+
+/// How the cells of a table's rows become objects. The row itself comes first.
+#[derive(Default)]
+struct RowPlan {
+    /// Which `fields` belong to each object.
+    objects: SmallVec<[Range<usize>; 2]>,
+    /// Keys, and where their values come from.
+    fields: SmallVec<[(usize, Source); 16]>,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Cell(usize),
+    Object(usize),
 }
 
 struct FieldEntry {
