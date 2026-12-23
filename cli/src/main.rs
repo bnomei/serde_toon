@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, IntoInnerError, Read, Write};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use clap::{ArgAction, Parser};
@@ -9,7 +10,8 @@ use serde_json::Value;
 use serde_toon::{DecodeOptions, Delimiter, EncodeOptions, Indent};
 use tiktoken_rs::cl100k_base;
 
-const OUTPUT_BUFFER: usize = 64 * 1024;
+/// Size of the read and write buffers.
+const BUFFER: usize = 64 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(name = "toon", version, about = "TOON encoder/decoder")]
@@ -135,7 +137,8 @@ fn write_toon(
 
 fn run_decode(args: &Args, input_source: &InputSource) -> Result<(), Box<dyn Error>> {
     let reader = open_input_reader(input_source)?;
-    let value = decode_value_from_reader(args, reader)?;
+    // The process ends after writing, so freeing the tree node by node is wasted work.
+    let value = ManuallyDrop::new(decode_value_from_reader(args, reader)?);
     run_decode_value(args, &value, input_source)
 }
 
@@ -364,8 +367,14 @@ fn read_input_text(input_source: &InputSource) -> Result<String, Box<dyn Error>>
 
 fn open_input_reader(input_source: &InputSource) -> Result<Box<dyn BufRead>, Box<dyn Error>> {
     match input_source {
-        InputSource::Stdin => Ok(Box::new(BufReader::new(io::stdin().lock()))),
-        InputSource::File(path) => Ok(Box::new(BufReader::new(fs::File::open(path)?))),
+        InputSource::Stdin => Ok(Box::new(BufReader::with_capacity(
+            BUFFER,
+            io::stdin().lock(),
+        ))),
+        InputSource::File(path) => Ok(Box::new(BufReader::with_capacity(
+            BUFFER,
+            fs::File::open(path)?,
+        ))),
     }
 }
 
@@ -431,7 +440,7 @@ where
 
 fn write_json(writer: &mut dyn Write, value: &Value, indent: usize) -> Result<(), Box<dyn Error>> {
     // The formatter writes every token on its own.
-    let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, writer);
+    let mut writer = BufWriter::with_capacity(BUFFER, writer);
     if indent == 0 {
         serde_json::to_writer(&mut writer, value)?;
     } else {
