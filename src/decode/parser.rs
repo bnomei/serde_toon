@@ -389,8 +389,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         delimiter: char,
         expected_len: usize,
     ) -> Result<(usize, usize)> {
-        let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
-        let mut plan = RowPlan::default();
+        let mut plan = RowPlan::new(fields);
+        let leaf_count = plan.cells;
         let start = self.lists.open_pairs.len();
         let mut seen = SeenKeys::default();
         let mut entries = 0;
@@ -497,8 +497,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<usize> {
         let start = self.arena.children.len();
         let mut tokens = TokenBuf::new();
-        let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
-        let mut plan = RowPlan::default();
+        let mut plan = RowPlan::new(fields);
+        let leaf_count = plan.cells;
         let mut row_level = None;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
@@ -595,18 +595,19 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok(())
     }
 
-    /// Adds `count` cells to the arena's children in one pass over `text`. Returns false and
-    /// adds nothing if anything is unusual, such as a wrong count or `stop` before the first
-    /// delimiter. The caller then splits the text first, which finds errors in their order.
+    /// Adds `count` cells to the arena's children in one pass over `text`, or any number of
+    /// them in non-strict mode. Returns false and adds nothing if anything is unusual, such as
+    /// a wrong count or `stop` before the first delimiter. The caller then splits the text
+    /// first, which finds errors in their order.
     fn read_plain_cells(&mut self, text: &str, delimiter: char, stop: u8, count: usize) -> bool {
         let children = self.arena.children.len();
         let nodes = self.arena.nodes.len();
         let strings = self.arena.strings.len();
         let shared = (self.null_node, self.empty_string_node);
-        if self
-            .try_read_cells(text, delimiter as u8, stop, count)
-            .is_some()
-        {
+        let limit = if self.strict { count } else { usize::MAX };
+        let is_read = self.try_read_cells(text, delimiter as u8, stop, limit);
+        let is_complete = self.arena.children.len() - children == count;
+        if is_read.is_some() && (is_complete || !self.strict) {
             return true;
         }
         self.arena.children.truncate(children);
@@ -666,19 +667,20 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Some((node, end))
     }
 
+    /// Reads all cells if there are at most `limit`.
     #[inline]
     fn try_read_cells(
         &mut self,
         text: &str,
         delimiter: u8,
         mut stop: u8,
-        count: usize,
+        limit: usize,
     ) -> Option<()> {
         let span = self.span_for(text);
         let input = self.arena.input;
         let bytes = &input.as_bytes()[..span.end];
         let mut at = span.start;
-        for left in (0..count).rev() {
+        for _ in 0..limit {
             while bytes.get(at) == Some(&b' ') {
                 at += 1;
             }
@@ -732,7 +734,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             self.arena.children.push(value);
             match bytes.get(at) {
-                None => return (left == 0).then_some(()),
+                None => return Some(()),
                 Some(&byte) if byte == delimiter => at += 1,
                 Some(_) => return None,
             }
@@ -742,7 +744,6 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     }
 
     /// Adds the object with these fields to `plan`. `cells` counts the cells before it.
-    /// Strict headers have already rejected duplicate fields.
     fn plan_object(
         &mut self,
         fields: &[FieldEntry],
@@ -764,18 +765,25 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             plan.fields[at] = (key, source);
         }
+        // Strict headers have already rejected duplicate fields.
+        if !self.strict {
+            let mut keys: Vec<usize> = plan.fields[start..end].iter().map(|f| f.0).collect();
+            keys.sort_unstable();
+            plan.repeats_key |= keys.windows(2).any(|pair| pair[0] == pair[1]);
+        }
         object
     }
 
     /// Adds the objects of a row, whose cells are the arena's last children.
     fn push_row(&mut self, fields: &[FieldEntry], plan: &mut RowPlan, first_cell: usize) -> usize {
-        if !self.strict {
+        if plan.objects.is_empty() {
+            self.plan_object(fields, plan, &mut 0);
+        }
+        let is_complete = || self.arena.children.len() - first_cell == plan.cells;
+        if !self.strict && (plan.repeats_key || !is_complete()) {
             let row = self.build_field_object(fields, &mut { first_cell });
             self.arena.children.truncate(first_cell);
             return row;
-        }
-        if plan.objects.is_empty() {
-            self.plan_object(fields, plan, &mut 0);
         }
         let row = self.arena.nodes.len();
         let first_pair = self.arena.pairs.len();
@@ -1761,6 +1769,19 @@ struct RowPlan {
     objects: SmallVec<[Range<usize>; 2]>,
     /// Keys, and where their values come from.
     fields: SmallVec<[(usize, Source); 16]>,
+    /// Cells in a complete row.
+    cells: usize,
+    /// Whether an object has two fields of one name, which only non-strict mode allows.
+    repeats_key: bool,
+}
+
+impl RowPlan {
+    fn new(fields: &[FieldEntry]) -> Self {
+        Self {
+            cells: fields.iter().map(FieldEntry::leaf_count).sum(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
