@@ -6,9 +6,6 @@ use std::io::Write;
 use serde::Serialize;
 use serde_json::Value;
 
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
-
 use self::document::{Document, Node};
 use crate::num::number::append_f64;
 use crate::text::string::{analyze_string, escape_string_into_bytes};
@@ -16,10 +13,6 @@ use crate::{EncodeOptions, Error, Indent, Result};
 
 /// `to_writer` collects this many bytes before it calls the writer.
 const WRITE_CHUNK: usize = 8 * 1024;
-#[cfg(feature = "parallel")]
-const PARALLEL_TABULAR_MIN_ROWS: usize = 256;
-#[cfg(feature = "parallel")]
-const PARALLEL_TABULAR_MIN_CELLS: usize = 2048;
 
 pub fn to_string<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<String> {
     to_vec(value, options).map(bytes_to_string)
@@ -106,7 +99,6 @@ trait Sink {
     fn finish_line(&mut self, out: &mut Vec<u8>) -> Result<()>;
 }
 
-#[derive(Clone, Copy)]
 struct InMemory;
 
 impl Sink for InMemory {
@@ -354,78 +346,27 @@ impl<'d, S: Sink> Encoder<'d, S> {
     }
 
     fn encode_rows(&mut self, at: usize, table: &Table, level: usize) -> Result<()> {
-        let rows = self.children(at);
-        #[cfg(feature = "parallel")]
-        if rows.left >= PARALLEL_TABULAR_MIN_ROWS
-            && self.node(at).size() >= PARALLEL_TABULAR_MIN_CELLS
-        {
-            return self.encode_rows_parallel(rows, table, level);
-        }
-        for (index, row) in rows.enumerate() {
-            self.encode_row(index, row, table, level)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "parallel")]
-    fn encode_rows_parallel(
-        &mut self,
-        rows: Children<'d>,
-        table: &Table,
-        level: usize,
-    ) -> Result<()> {
-        let rows: Vec<_> = rows.enumerate().collect();
-        let (document, delimiter, indent_size) = (self.document, self.delimiter, self.indent_size);
-        let chunks: Vec<Result<Vec<u8>>> = rows
-            .par_chunks(PARALLEL_TABULAR_MIN_ROWS / 4)
-            .map(|rows| {
-                let mut encoder = Encoder {
-                    document,
-                    delimiter,
-                    indent_size,
-                    out: Vec::new(),
-                    // Rows always follow their header line.
-                    has_lines: true,
-                    sink: InMemory,
-                };
-                for &(index, row) in rows {
-                    encoder.encode_row(index, row, table, level)?;
+        for (index, (key, row)) in self.children(at).enumerate() {
+            self.start_line(level, false);
+            if let Some(key) = key {
+                self.append_key(key);
+                self.out.extend_from_slice(b": ");
+            }
+            match table {
+                Table::Flat { columns, .. } => {
+                    for column in 0..*columns {
+                        if column > 0 {
+                            self.out.push(self.delimiter as u8);
+                        }
+                        // Scalars take one node each, so cells alternate with keys.
+                        self.append_scalar(row + 2 + 2 * column);
+                    }
                 }
-                Ok(encoder.out)
-            })
-            .collect();
-        for chunk in chunks {
-            self.out.extend_from_slice(&chunk?);
+                Table::Grid(grid) => self.append_grid_row(grid, index, true),
+            }
             self.finish_line()?;
         }
         Ok(())
-    }
-
-    fn encode_row(
-        &mut self,
-        index: usize,
-        (key, row): (Option<usize>, usize),
-        table: &Table,
-        level: usize,
-    ) -> Result<()> {
-        self.start_line(level, false);
-        if let Some(key) = key {
-            self.append_key(key);
-            self.out.extend_from_slice(b": ");
-        }
-        match table {
-            Table::Flat { columns, .. } => {
-                for column in 0..*columns {
-                    if column > 0 {
-                        self.out.push(self.delimiter as u8);
-                    }
-                    // Scalars take one node each, so cells alternate with keys.
-                    self.append_scalar(row + 2 + 2 * column);
-                }
-            }
-            Table::Grid(grid) => self.append_grid_row(grid, index, true),
-        }
-        self.finish_line()
     }
 
     fn append_grid_row(&mut self, grid: &Grid, row: usize, first: bool) {
