@@ -29,7 +29,7 @@ fn main() -> serde_toon::Result<()> {
 ## Choosing an API
 
 - Use `to_string` / `from_str` for typed data, `decode_to_value` for a `serde_json::Value`, or `toon!(input)` to accept either JSON or TOON.
-- `to_writer` writes output incrementally after serializing the input into a `Value`. `from_reader` buffers the input; `from_reader_streaming` reads incrementally from a `BufRead` but still builds the decoded value.
+- `to_writer` writes output incrementally after collecting the whole input in memory. `from_reader` buffers the input; `from_reader_streaming` reads incrementally from a `BufRead` but still builds the decoded value.
 - Use `EncodeOptions` for indentation and delimiters. Decoding is strict by default. `validate_str` also rejects trailing ASCII spaces on non-comment lines; it does not check encoder canonicality.
 
 TOON 4.1 supports nested tabular field groups, keyed tabular objects, and full-line `#` comments. Dotted keys are literal. Only ASCII spaces are trimmed from tokens; other Unicode whitespace is data. The value model preserves `i64`/`u64` integers; larger integers and decimals can round to `f64`. Overflow beyond finite `f64` decodes as a string. Encoding uses plain decimal notation, turns negative zero into `0`, and follows Serde JSON's treatment of non-finite floats as `null`.
