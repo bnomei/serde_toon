@@ -89,8 +89,8 @@ const MAX_SPARE: usize = 1024 * 1024;
 
 thread_local! {
     /// The empty lists of the last document. Growing new ones for every document would cost
-    /// more than time: glibc may start them in memory that another thread allocated, and
-    /// `realloc` stays there, so threads that encode at once would wait for each other.
+    /// more than time: glibc may start them in a small block that another thread allocated,
+    /// and `realloc` stays there, so threads that encode at once would wait for each other.
     static SPARE: Cell<(Vec<Node>, String)> = const { Cell::new((Vec::new(), String::new())) };
 }
 
@@ -109,7 +109,10 @@ impl Drop for Document {
 
 impl Document {
     fn new() -> Self {
-        let (nodes, text) = SPARE.try_with(Cell::take).unwrap_or_default();
+        let (mut nodes, mut text) = SPARE.try_with(Cell::take).unwrap_or_default();
+        // New lists start above the size of the blocks that glibc shares, 1032 bytes.
+        nodes.reserve(64);
+        text.reserve(1536);
         Self {
             nodes,
             text,

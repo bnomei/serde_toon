@@ -1,5 +1,6 @@
 mod document;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -13,6 +14,16 @@ use crate::{EncodeOptions, Error, Indent, Result};
 
 /// `to_writer` collects this many bytes before it calls the writer.
 const WRITE_CHUNK: usize = 8 * 1024;
+/// Output that should fit in this many bytes is collected in `SCRATCH` and then copied.
+/// glibc may serve blocks up to this size from memory that another thread allocated. When
+/// the estimate is too low, `realloc` would grow them there and threads would wait.
+const SHORT_OUTPUT: usize = 1024;
+/// A larger `SCRATCH` is not kept.
+const MAX_SCRATCH: usize = 64 * 1024;
+
+thread_local! {
+    static SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
 
 pub fn to_string<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<String> {
     to_vec(value, options).map(bytes_to_string)
@@ -28,7 +39,7 @@ pub fn to_string_into<T: Serialize>(
     // Nothing below can fail, so `out` keeps its content when an error is returned.
     let mut bytes = std::mem::take(out).into_bytes();
     bytes.clear();
-    *out = bytes_to_string(encode_document(&document, options, bytes)?);
+    *out = bytes_to_string(encode_document_into(&document, options, bytes)?);
     Ok(())
 }
 
@@ -36,18 +47,18 @@ pub fn to_string_from_json_str(input: &str, options: &EncodeOptions) -> Result<S
     validate_options(options)?;
     let document = Document::from_json(input)
         .map_err(|err| Error::serialize_with_source(format!("invalid json: {err}"), err))?;
-    encode_document(&document, options, Vec::new()).map(bytes_to_string)
+    encode_document(&document, options).map(bytes_to_string)
 }
 
 pub(crate) fn value_to_string(value: &Value, options: &EncodeOptions) -> Result<String> {
     validate_options(options)?;
     let document = Document::from_value(value);
-    encode_document(&document, options, Vec::new()).map(bytes_to_string)
+    encode_document(&document, options).map(bytes_to_string)
 }
 
 pub fn to_vec<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Vec<u8>> {
     validate_options(options)?;
-    encode_document(&serialize(value)?, options, Vec::new())
+    encode_document(&serialize(value)?, options)
 }
 
 pub fn to_writer<T: Serialize, W: Write>(
@@ -57,9 +68,25 @@ pub fn to_writer<T: Serialize, W: Write>(
 ) -> Result<()> {
     validate_options(options)?;
     let document = serialize(value)?;
-    let mut encoder = Encoder::new(&document, options, Vec::new(), Writer(writer));
+    let mut encoder = Encoder::new(&document, options, take_scratch(), Writer(writer));
     encoder.encode_root()?;
-    encoder.sink.write(&mut encoder.out)
+    encoder.sink.write(&mut encoder.out)?;
+    keep_scratch(encoder.out);
+    Ok(())
+}
+
+fn take_scratch() -> Vec<u8> {
+    // This fails only while the thread ends.
+    let mut scratch = SCRATCH.try_with(Cell::take).unwrap_or_default();
+    scratch.reserve(2 * SHORT_OUTPUT);
+    scratch
+}
+
+fn keep_scratch(mut scratch: Vec<u8>) {
+    if scratch.capacity() <= MAX_SCRATCH {
+        scratch.clear();
+        let _ = SCRATCH.try_with(|kept| kept.set(scratch));
+    }
 }
 
 fn validate_options(options: &EncodeOptions) -> Result<()> {
@@ -75,14 +102,30 @@ fn serialize<T: Serialize>(value: &T) -> Result<Document> {
         .map_err(|err| Error::serialize_with_source(format!("serialize failed: {err}"), err))
 }
 
-fn encode_document(document: &Document, options: &EncodeOptions, out: Vec<u8>) -> Result<Vec<u8>> {
+fn encode_document(document: &Document, options: &EncodeOptions) -> Result<Vec<u8>> {
+    if estimate_len(document) > SHORT_OUTPUT {
+        return encode_document_into(document, options, Vec::new());
+    }
+    let scratch = encode_document_into(document, options, take_scratch())?;
+    let out = scratch.as_slice().to_vec();
+    keep_scratch(scratch);
+    Ok(out)
+}
+
+fn encode_document_into(
+    document: &Document,
+    options: &EncodeOptions,
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>> {
+    out.reserve(estimate_len(document));
     let mut encoder = Encoder::new(document, options, out, InMemory);
-    // Every byte of text is written once per use. The rest is mostly separators.
-    encoder
-        .out
-        .reserve(document.text.len() + document.nodes.len() * 2);
     encoder.encode_root()?;
     Ok(encoder.out)
+}
+
+fn estimate_len(document: &Document) -> usize {
+    // Every byte of text is written once per use. The rest is mostly separators.
+    document.text.len() + document.nodes.len() * 2
 }
 
 fn bytes_to_string(bytes: Vec<u8>) -> String {
