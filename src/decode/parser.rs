@@ -1249,7 +1249,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<()> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') {
+        if memchr(b'"', bytes).is_none() {
             let delim_byte = delimiter as u8;
             let mut start = 0;
             for idx in memchr_iter(delim_byte, bytes) {
@@ -1336,7 +1336,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Result<bool> {
         tokens.clear();
         let bytes = input.as_bytes();
-        if input.is_ascii() && !bytes.contains(&b'"') {
+        if memchr(b'"', bytes).is_none() {
             let delim_byte = delimiter as u8;
             if memchr2(delim_byte, b':', bytes).is_some_and(|i| bytes[i] == b':') {
                 return Ok(false);
