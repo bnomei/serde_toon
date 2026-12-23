@@ -210,3 +210,19 @@ fn indent_zero_is_rejected() {
         .failure()
         .stderr(contains("indent size must be greater than zero"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn decode_reports_a_failed_write() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = dir.path().join("input.toon");
+    write_file(&input, "name: Ada");
+
+    cargo_bin_cmd!("toon")
+        .arg(&input)
+        .args(["-o", "/dev/full"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr("ERROR  No space left on device (os error 28)\n");
+}

@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IntoInnerError, Read, Write};
 use std::path::Path;
 
 use clap::{ArgAction, Parser};
@@ -8,6 +8,8 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_toon::{DecodeOptions, Delimiter, EncodeOptions, Indent};
 use tiktoken_rs::cl100k_base;
+
+const OUTPUT_BUFFER: usize = 64 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(name = "toon", version, about = "TOON encoder/decoder")]
@@ -425,15 +427,19 @@ fn write_output(path: Option<&str>, data: &[u8]) -> Result<(), Box<dyn Error>> {
 }
 
 fn write_json(writer: &mut dyn Write, value: &Value, indent: usize) -> Result<(), Box<dyn Error>> {
+    // The formatter writes every token on its own.
+    let mut writer = BufWriter::with_capacity(OUTPUT_BUFFER, writer);
     if indent == 0 {
-        serde_json::to_writer(writer, value)?;
-        return Ok(());
+        serde_json::to_writer(&mut writer, value)?;
+    } else {
+        let indent_bytes = vec![b' '; indent];
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(&indent_bytes);
+        let mut serializer = serde_json::Serializer::with_formatter(&mut writer, formatter);
+        value.serialize(&mut serializer)?;
     }
-
-    let indent_bytes = vec![b' '; indent];
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(&indent_bytes);
-    let mut serializer = serde_json::Serializer::with_formatter(writer, formatter);
-    value.serialize(&mut serializer)?;
+    // Dropping a BufWriter hides write errors. `flush` would also flush stdout, which
+    // reports errors for an unterminated last line that are ignored at exit today.
+    writer.into_inner().map_err(IntoInnerError::into_error)?;
     Ok(())
 }
 
