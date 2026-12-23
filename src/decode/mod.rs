@@ -530,7 +530,7 @@ impl Decoder {
             if memchr(b'"', bytes).is_some() {
                 return Err(Error::decode("characters after quoted token"));
             }
-            if inner.chars().any(|ch| ch < ' ' && ch != '\t') {
+            if has_control_character(bytes) {
                 return Err(Error::decode("unescaped control character"));
             }
             return Ok(inner.to_string());
@@ -542,7 +542,7 @@ impl Decoder {
             if memchr(b'"', &bytes[idx..esc_pos]).is_some() {
                 return Err(Error::decode("characters after quoted token"));
             }
-            if inner[idx..esc_pos].chars().any(|ch| ch < ' ' && ch != '\t') {
+            if has_control_character(&bytes[idx..esc_pos]) {
                 return Err(Error::decode("unescaped control character"));
             }
             out.push_str(&inner[idx..esc_pos]);
@@ -583,7 +583,7 @@ impl Decoder {
         if memchr(b'"', &bytes[idx..]).is_some() {
             return Err(Error::decode("characters after quoted token"));
         }
-        if inner[idx..].chars().any(|ch| ch < ' ' && ch != '\t') {
+        if has_control_character(&bytes[idx..]) {
             return Err(Error::decode("unescaped control character"));
         }
         out.push_str(&inner[idx..]);
@@ -2143,6 +2143,16 @@ pub(super) fn trim_ascii(input: &str) -> &str {
         end -= 1;
     }
     &input[start..end]
+}
+
+/// Tabs may appear in quoted strings. Other control characters must be escaped.
+pub(super) fn has_control_character(bytes: &[u8]) -> bool {
+    // A chunk without an early exit compiles to vector instructions.
+    bytes.chunks(32).any(|chunk| {
+        chunk
+            .iter()
+            .fold(false, |found, &byte| found | (byte < b' ' && byte != b'\t'))
+    })
 }
 
 pub(super) fn is_blank_line(line: &str) -> bool {

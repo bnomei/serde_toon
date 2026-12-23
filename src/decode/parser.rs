@@ -10,7 +10,9 @@ use crate::error::Location;
 use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::scan::{scan_lines, ScanLine, ScanResult};
-use super::{number_syntax, split_key_value, trim_ascii, NumberSyntax, Structure};
+use super::{
+    has_control_character, number_syntax, split_key_value, trim_ascii, NumberSyntax, Structure,
+};
 
 type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
 
@@ -968,7 +970,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
         let inner = &token[1..token.len() - 1];
         let bytes = inner.as_bytes();
-        if bytes.iter().any(|&byte| byte < 0x20 && byte != b'\t') {
+        if has_control_character(bytes) {
             return Err(Error::decode("literal control character in quoted string"));
         }
         if memchr(b'\\', bytes).is_none() {
