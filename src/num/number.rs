@@ -1,3 +1,7 @@
+//! TOON number spelling shared by document collection and number canonicalization.
+//! Integers representable as i64 or u64 stay exact. Floating-point output uses plain
+//! decimal notation, folds negative zero to zero, and maps non-finite values to `null`.
+
 use serde_json::Number;
 use smallvec::SmallVec;
 
@@ -13,6 +17,9 @@ pub fn append_json_number(out: &mut Vec<u8>, number: &Number) {
     append_json_number_bytes(out, number);
 }
 
+/// Appends through the first available i64, u64, or f64 representation.
+/// Arbitrary-precision numbers can therefore round through f64; if no representation
+/// is available, appends `null` rather than preserving the original JSON token.
 pub fn append_json_number_bytes<B: ByteSink>(out: &mut B, number: &Number) {
     if let Some(value) = number.as_i64() {
         let mut buffer = itoa::Buffer::new();
@@ -31,6 +38,8 @@ pub fn append_json_number_bytes<B: ByteSink>(out: &mut B, number: &Number) {
     out.extend_bytes(b"null");
 }
 
+/// Appends shortest-round-trip digits expanded to plain decimal, without a `.0` suffix.
+/// Both zero signs become `0`; NaN and infinities become `null`.
 pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
     if !value.is_finite() {
         out.extend_bytes(b"null");
@@ -43,7 +52,8 @@ pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
     let mut buffer = zmij::Buffer::new();
     let raw = buffer.format_finite(value);
     let bytes = raw.as_bytes();
-    // These are the shortest digits, so ".0" is the only trailing zero there can be.
+    // The shortest significand needs no fractional-zero trimming beyond the formatter's
+    // integral `.0` suffix. Zeros in an integer's magnitude must be preserved.
     if let Some(integer) = bytes.strip_suffix(b".0") {
         out.extend_bytes(integer);
     } else {
@@ -57,6 +67,8 @@ pub(crate) fn append_f64<B: ByteSink>(out: &mut B, value: f64) {
     }
 }
 
+/// Expands trusted finite formatter output, not arbitrary numeric input.
+/// The f64 exponent range bounds both exponent arithmetic and inserted zero padding.
 fn expand_exponent_into<B: ByteSink>(out: &mut B, raw: &str) {
     let bytes = raw.as_bytes();
     let mut i = 0;

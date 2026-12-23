@@ -1,3 +1,9 @@
+//! Indexed tree storage for owned values and input-backed decoding.
+//!
+//! Decode nodes use kind-dependent ranges: arrays index `children`, objects index
+//! `pairs`, and inline scalar text indexes the original UTF-8 input. Node indices
+//! may be shared, so the decoded tree is not necessarily a tree of unique nodes.
+
 use smol_str::SmolStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +21,7 @@ pub enum NodeData {
     None,
     Bool(bool),
     String(usize),
+    /// In decode arenas, a cached unsigned integer value, not a `numbers` index.
     Number(usize),
 }
 
@@ -39,9 +46,10 @@ pub struct Pair {
 #[derive(Debug)]
 pub struct Node {
     pub kind: NodeKind,
-    /// Where the children start, or the text of a string or number without `data`.
+    /// Start in `children` for arrays, `pairs` for objects, or input bytes for
+    /// strings and numbers stored inline (including cached unsigned integers).
     pub first_child: usize,
-    /// The number of children, or of bytes of that text.
+    /// Number of children or pairs, or byte length of inline scalar text.
     pub child_len: usize,
     pub data: NodeData,
 }
@@ -62,6 +70,8 @@ impl Arena {
     }
 }
 
+/// Reusable buffers without an input borrow. Entries may still contain offsets
+/// and indices from the old document until cleared before reuse.
 #[derive(Debug, Default)]
 pub struct ArenaParts {
     pub nodes: Vec<Node>,
@@ -87,6 +97,8 @@ impl ArenaParts {
     }
 }
 
+/// Decode storage whose spans refer to `input` and whose escaped strings are owned.
+/// Text backed by owned strings cannot outlive a borrow of this view.
 #[derive(Debug)]
 pub struct ArenaView<'a> {
     pub input: &'a str,
@@ -116,6 +128,8 @@ impl<'a> ArenaView<'a> {
         Self::from_empty_parts(input, parts)
     }
 
+    /// Rebinds retained capacity to a new input. Every buffer must already be empty;
+    /// old offsets and indices are invalid for the new document.
     pub(crate) fn from_empty_parts(input: &'a str, parts: ArenaParts) -> Self {
         debug_assert!(
             parts.nodes.is_empty()
@@ -159,8 +173,9 @@ impl<'a> ArenaView<'a> {
         self.input.get(span.start..span.end)
     }
 
-    /// The text of a string or number. Only strings with escapes have an entry in `strings`.
-    /// `NodeData::Number` holds the value of a plain unsigned integer, not an index.
+    /// Resolves scalar text for a string or number node produced by the decoder.
+    /// Unescaped text stays in the input; escaped strings use `strings`. Cached
+    /// unsigned integers retain their input range for conversions needing the lexeme.
     pub(crate) fn node_text(&self, node: &Node) -> Option<&str> {
         match node.data {
             NodeData::None | NodeData::Number(_) => self

@@ -1,3 +1,7 @@
+//! TOON scalar quoting, UTF-8-preserving escaping, and key classification.
+//! Scalar strings and object keys use different unquoted grammars; key tags only
+//! filter equality candidates and never replace comparison of the complete key.
+
 use memchr::{memchr, memchr3};
 use smallvec::SmallVec;
 
@@ -118,6 +122,8 @@ const CLASS: [u8; 256] = {
 };
 
 /// Returns whether `value` needs quotes and, if so, whether it also needs escapes.
+/// Escape requirements always imply quotes. Numeric-looking strings are quoted
+/// conservatively; this is not a numeric parser. Encoder delimiters are comma, pipe, or tab.
 pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
     let bytes = value.as_bytes();
     let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
@@ -128,8 +134,8 @@ pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
             .iter()
             .fold(0, |classes, &byte| classes | CLASS[byte as usize])
     } else if find_escape(bytes).is_some() {
-        // Searching long text takes less time than looking up every byte, and most of it has
-        // a line break or a comma early on.
+        // Long strings use an escape scan before the separate structural/delimiter scans.
+        // Any escape already implies both flags, so no further classification is needed.
         ESCAPE
     } else if memchr3(delimiter as u8, b':', b'[', bytes).is_some()
         || memchr3(b']', b'{', b'}', bytes).is_some()
@@ -195,6 +201,9 @@ pub fn escape_string_into(out: &mut String, value: &str) {
     }
 }
 
+/// Appends escaped string contents without surrounding quotes.
+/// Only ASCII controls, quotes, and backslashes are replaced; all multibyte UTF-8
+/// sequences are copied intact, so appending to valid UTF-8 preserves its validity.
 pub fn escape_string_into_bytes<B: ByteSink>(out: &mut B, value: &str) {
     let mut rest = value.as_bytes();
     while let Some(at) = find_escape(rest) {
@@ -221,7 +230,8 @@ fn find_escape(bytes: &[u8]) -> Option<usize> {
     let needs_escape = |byte: u8| (byte < b' ') | (byte == b'"') | (byte == b'\\');
     let mut at = 0;
     for chunk in bytes.as_chunks::<16>().0 {
-        // Without an early exit this compiles to vector instructions.
+        // A full-chunk reduction permits vectorization; the scalar scan below finds
+        // the first escape in the matching chunk or the remaining short tail.
         if chunk
             .iter()
             .fold(false, |found, &byte| found | needs_escape(byte))
@@ -244,7 +254,8 @@ pub fn is_canonical_unquoted_key(key: &str) -> bool {
             != 0
 }
 
-/// Equal keys have equal tags. Different keys mostly differ in length or in their last bytes.
+/// Cheap equality prefilter using key length and trailing bytes.
+/// Equal keys have equal tags, but collisions require a full byte comparison.
 pub(crate) fn key_tag(bytes: &[u8]) -> u64 {
     let tail = if let Some(tail) = bytes.last_chunk() {
         u64::from_le_bytes(*tail)

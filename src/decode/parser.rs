@@ -1,3 +1,9 @@
+//! Parses TOON into input-backed arena nodes with document-local interned keys.
+//!
+//! Unfinished containers use scratch suffixes until nested containers close, then
+//! publish contiguous ranges in the arena. Scratch capacity survives documents,
+//! but its entries and all key predictions are reset for each parse.
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::{size_of, take};
@@ -34,10 +40,14 @@ const LINEAR_FIELDS: usize = 32;
 /// An id that no key has.
 const NO_KEY: usize = usize::MAX;
 
+/// Populates an empty arena and returns its root index. On error the arena may
+/// contain partial nodes; clear it before parsing another document.
 pub fn parse_into<'a>(arena: &mut ArenaView<'a>, options: &DecodeOptions) -> Result<usize> {
     with_lists(|lists| ArenaParser::new(arena, lists, options, false).parse())
 }
 
+/// Parses with additional source-validation checks, still constructing arena nodes.
+/// Requires the same empty-arena contract as `parse_into`.
 pub fn parse_into_validate<'a>(
     arena: &mut ArenaView<'a>,
     options: &DecodeOptions,
@@ -60,7 +70,7 @@ pub struct ParserLists {
 }
 
 impl ParserLists {
-    /// The bytes that the lists have room for.
+    /// Estimated retained vector storage, excluding the bounded key-tag buffer.
     pub fn room(&self) -> usize {
         self.lines.capacity() * size_of::<ScanLine>()
             + self.next_keys.capacity() * size_of::<usize>()
@@ -667,7 +677,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Some((node, end))
     }
 
-    /// Reads all cells if there are at most `limit`.
+    /// Speculatively appends cells, possibly leaving partial output on failure.
+    /// `read_plain_cells` owns rollback, including shared scalar-node indices.
     #[inline]
     fn try_read_cells(
         &mut self,
@@ -774,7 +785,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         object
     }
 
-    /// Adds the objects of a row, whose cells are the arena's last children.
+    /// Replaces the trailing cell indices with row objects and returns the row node.
+    /// Complete rows with unique field names reuse the plan; permissive rows with
+    /// missing cells or duplicate names use the general object builder instead.
     fn push_row(&mut self, fields: &[FieldEntry], plan: &mut RowPlan, first_cell: usize) -> usize {
         if plan.objects.is_empty() {
             self.plan_object(fields, plan, &mut 0);
@@ -1529,6 +1542,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         self.arena.children.reserve(scan.non_blank);
     }
 
+    /// Converts a subslice of this arena's original input to byte offsets.
+    /// An unrelated or newly allocated string is not a valid argument, even if
+    /// its contents match the input; offsets are derived from pointer addresses.
     fn span_for(&self, slice: &str) -> Span {
         let base = self.arena.input.as_ptr() as usize;
         let start = slice.as_ptr() as usize - base;
@@ -1715,6 +1731,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         index
     }
 
+    /// Caches an unsigned value only when it fits `usize`, retaining the lexeme
+    /// on every target for conversions that cannot use the cache.
     fn push_uint(&mut self, value: u64, span: Span) -> usize {
         let index = self.push_span(NodeKind::Number, span);
         if let Ok(value) = usize::try_from(value) {
@@ -1865,7 +1883,9 @@ struct SeenKeys {
     index: Option<HashMap<usize, usize>>,
 }
 
-/// Adds a pair to the object whose pairs begin at `start`.
+/// Inserts into the unfinished object's suffix beginning at `start`.
+/// Strict insertion rejects duplicates; permissive insertion replaces the value
+/// in its original position. `seen` belongs to this suffix, not to nested objects.
 fn insert_pair(
     pairs: &mut Vec<Pair>,
     start: usize,

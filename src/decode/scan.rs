@@ -1,3 +1,6 @@
+//! Line metadata for input-backed parsing, preserving original byte offsets.
+//! Comments are marked blank but remain distinguishable from structural blank lines.
+
 use memchr::memchr_iter;
 
 use crate::error::Location;
@@ -5,7 +8,8 @@ use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScanLine {
-    /// The content without indentation and trailing spaces is `start..end`.
+    /// For nonblank lines, `start..end` excludes indentation and trailing spaces.
+    /// Comment lines have an empty range; blank-line ranges are not content.
     pub start: usize,
     pub end: usize,
     level: u32,
@@ -25,7 +29,10 @@ pub struct ScanResult {
     pub non_blank: usize,
 }
 
-/// Fills `scan`, whose list of lines is empty.
+/// Scans into reusable storage; callers provide empty `lines` and zero `non_blank`.
+/// Offsets include any initial BOM, while content excludes it. `validate` adds
+/// trailing-space checks independently of strict indentation checks. On error,
+/// `scan` may contain a partial result and must be reset before reuse.
 pub fn scan_lines(
     scan: &mut ScanResult,
     input: &str,
@@ -141,9 +148,8 @@ fn build_line(
             indent_chars += 1;
         }
     }
-    // Comments are removed before indentation and every structural operation.
-    // In particular, oddly-indented comments are valid and do not become blank
-    // lines inside an array scope.
+    // Space-indented comments bypass the indentation-multiple check. Keep their
+    // marker so parsers skip them rather than treat them as structural blanks.
     if rest.first() == Some(&b'#') {
         return Ok(ScanLine {
             start: end,
@@ -159,7 +165,7 @@ fn build_line(
     Ok(ScanLine {
         start: start + indent_chars,
         end,
-        // No line is indented by 4 billion levels.
+        // Saturate levels that cannot be represented by the compact metadata.
         level: u32::try_from(indent_columns / indent_size).unwrap_or(u32::MAX),
         is_blank: false,
         is_comment: false,

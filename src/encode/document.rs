@@ -4,6 +4,9 @@
 //! collected before the first byte is written. `Document` follows the semantics of
 //! `serde_json::to_value` (key conversion, last duplicate wins, error values) without
 //! allocating per key and per string.
+//!
+//! Input text is copied, not borrowed. Node and key indices remain document-local;
+//! completed containers delimit their subtrees by size and their key lists by length.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -43,8 +46,8 @@ pub(super) enum Node {
     Object {
         /// Every value is a scalar.
         flat: bool,
-        /// The text from the first to the last scalar is the row that a table shows: all
-        /// keys are shared and there is no array.
+        /// Scalar text is contiguous, with no newly copied keys, arrays, or failed values
+        /// interrupting it. Table recognition separately checks that this is a valid row.
         dense: bool,
         /// The first key in `Document::keys`. Objects with the same first key and length
         /// have equal keys in equal order. The reverse need not hold.
@@ -67,7 +70,9 @@ pub(super) struct Key {
     pub(super) start: usize,
     pub(super) len: usize,
     pub(super) needs_quotes: bool,
-    /// Where the `&'static str` of this key is, or zero for a key that may be freed.
+    /// Address of a static field name, or zero for dynamically supplied keys.
+    /// Used only with length as an equality shortcut, never dereferenced. Static
+    /// storage prevents address reuse from making unequal names appear identical.
     address: usize,
     /// The key that follows in `Document::keys`, or `NO_KEY`.
     pub(super) next: u32,
@@ -88,10 +93,14 @@ impl Node {
     }
 }
 
+/// Owns collected nodes and UTF-8 text independently of the serialized or parsed input.
+/// Successful collection replaces all `Open` placeholders before layout begins.
 pub(super) struct Document {
     pub(super) nodes: Vec<Node>,
     pub(super) keys: Vec<Key>,
-    /// Keys as they are, and scalars as they appear in the output, each with a delimiter.
+    /// Raw keys and preformatted scalars. Only scalars have an appended delimiter;
+    /// their recorded lengths exclude it. Dead text can remain after error recovery
+    /// or duplicate-key removal, so only node and key ranges identify live bytes.
     pub(super) text: Vec<u8>,
     delimiter: char,
     /// How many arrays and objects were opened.
@@ -114,15 +123,14 @@ pub(super) struct Document {
 /// and raw values. Only its own types know whether they are special in this build.
 const PRIVATE_NAME: &str = "$serde_json::private::";
 
-/// Lists with more room than this in bytes are freed instead of kept for the next document.
-/// That is enough for about 1.4 MB of output. Page faults for new lists would take almost as
-/// long as encoding, but a thread must not hold any amount of memory for its lifetime.
+/// Combined allocation limit for the three vectors retained by a thread after drop.
+/// Larger documents release their buffers rather than raising the thread's retained capacity.
 const MAX_SPARE: usize = 8 * 1024 * 1024;
 
 thread_local! {
-    /// The empty lists of the last document. Growing new ones for every document would cost
-    /// more than time: glibc may start them in a small block that another thread allocated,
-    /// and `realloc` stays there, so threads that encode at once would wait for each other.
+    /// One set of empty vectors per thread, taken out during collection, not borrowed.
+    /// Reentrant serialization can therefore collect another document without a borrow
+    /// conflict. Clearing lengths retains allocation contents; this is not secure erasure.
     static SPARE: Cell<(Vec<Node>, Vec<Key>, Vec<u8>)> =
         const { Cell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
@@ -173,6 +181,9 @@ impl Document {
         Ok(document)
     }
 
+    /// Collects exactly one JSON value, including duplicate-key normalization.
+    /// A reserved first key falls back to `Value` parsing so serde_json's enabled
+    /// private number/raw-value protocols, rather than this visitor, interpret it.
     pub(super) fn from_json(input: &str, delimiter: char) -> Result<Self> {
         let mut document = Self::new(delimiter);
         let mut json = serde_json::Deserializer::from_str(input);
@@ -387,7 +398,8 @@ impl Document {
         let address = key.as_ptr() as usize;
         // `NO_KEY` is out of range.
         match self.keys.get(open.next as usize) {
-            // Text that is never freed needs no comparison.
+            // Only static field names record nonzero addresses; pointer and length
+            // equality suffice here even if the document's copied text buffer moves.
             Some(next) if next.address == address && next.len == key.len() => {
                 self.repeat_key(open);
             }
@@ -449,7 +461,8 @@ impl Document {
         at.expect("capacity overflow")
     }
 
-    /// Copies the keys so far, because another key than the twin's follows them.
+    /// Copies a shared key-list prefix before linking a divergent suffix.
+    /// Existing objects must keep their key order when this object stops matching its twin.
     fn leave_twin(&mut self, open: &mut OpenObject) {
         open.next = NO_KEY;
         open.twin_left = 0;
@@ -1180,7 +1193,8 @@ impl ser::Serializer for KeySerializer<'_> {
     }
 }
 
-/// Collects any self-describing value, such as JSON text.
+/// Collects self-describing input by copying strings into document-owned storage.
+/// No reference with the deserializer's `'de` lifetime escapes into the document.
 impl<'de> DeserializeSeed<'de> for &mut Document {
     type Value = ();
 

@@ -1,3 +1,9 @@
+//! TOON decoding through input-backed arenas or a line-buffered reader.
+//!
+//! Typed results are owned so arena capacity can return to the thread-local pool.
+//! Direct `Value` conversion shares parser semantics but selects an explicit number
+//! policy; streaming builds a `Value` before any typed deserialization.
+
 mod parser;
 mod pool;
 mod scan;
@@ -26,7 +32,7 @@ use rayon::prelude::*;
 /// Below this many values, waking other threads costs more than they save.
 #[cfg(feature = "parallel")]
 const PARALLEL_MIN_VALUES: usize = 32 * 1024;
-/// Every chunk wakes a thread, so each must hold at least this many values.
+/// Target work per parallel chunk, estimated from array-child and object-pair counts.
 #[cfg(feature = "parallel")]
 const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 
@@ -52,6 +58,8 @@ const MIN_REPEATED_KEYS: usize = 32;
 /// Every object is compared with up to this many layouts.
 const MAX_LAYOUTS: usize = 16;
 
+/// Decodes an owned result, reusing thread-local buffers on success or error.
+/// `Value` uses direct conversion unless serde_json private keys require its visitor.
 pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Result<T> {
     let mut arena = pool::take_arena(input);
     let result = (|| {
@@ -66,6 +74,8 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
     result
 }
 
+/// Builds a `Value` directly, normalizing the numeric token `-0` to positive `0.0`.
+/// Unlike typed `Value` decoding, object keys are always treated as ordinary keys.
 pub fn from_str_value(input: &str, options: &DecodeOptions) -> Result<Value> {
     decode_value(input, options, Numbers::Plain)
 }
@@ -85,6 +95,9 @@ fn decode_value(input: &str, options: &DecodeOptions, numbers: Numbers) -> Resul
     result
 }
 
+/// Parses once, then decodes top-level array elements in input order.
+/// Small workloads stay serial; parallel workers share immutable arena storage
+/// and copy escaped strings rather than taking ownership from the arena.
 #[cfg(feature = "parallel")]
 pub fn from_str_parallel<T: DeserializeOwned + Send>(
     input: &str,
@@ -166,6 +179,9 @@ pub fn from_reader<T: DeserializeOwned, R: Read>(
     from_slice(&buffer, options)
 }
 
+/// Decodes using reusable line buffers instead of retaining the entire input text.
+/// The complete intermediate `Value` remains in memory; this is not an iterator
+/// over decoded records and does not bound the size of an individual line or value.
 pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
     mut reader: R,
     options: &DecodeOptions,
@@ -211,20 +227,25 @@ fn is_value<T>() -> bool {
         }
     }
     let typed: &dyn Typed = &PhantomData::<T>;
-    // SAFETY: Only the lifetime bound changes, and `id` reads no data. Types that differ
-    // in lifetimes alone share an id, but `Value` has no lifetimes.
+    // SAFETY: The lifetime extension is used only for the immediate `id` call;
+    // neither the trait object nor its reference escapes. The implementation reads
+    // no data. Lifetime-erased identity is sufficient here because `Value` has no
+    // lifetime parameters; this is not a general test of lifetime compatibility.
     let typed = unsafe { std::mem::transmute::<&dyn Typed, &(dyn Typed + 'static)>(typed) };
     typed.id() == TypeId::of::<Value>()
 }
 
 fn value_as<T>(value: Value) -> T {
     assert!(is_value::<T>());
-    // SAFETY: `T` is `Value`, and `ManuallyDrop` leaves the copy as the only owner.
+    // SAFETY: The assertion establishes that `T` is exactly `Value`, hence has
+    // identical layout. `ManuallyDrop` suppresses the source destructor, leaving
+    // the returned value as the sole owner of its allocations.
     unsafe { std::mem::transmute_copy::<ManuallyDrop<Value>, T>(&ManuallyDrop::new(value)) }
 }
 
 pub(crate) fn as_value<T>(value: &T) -> Option<&Value> {
-    // SAFETY: `T` is `Value`.
+    // SAFETY: The lazy branch runs only after exact `Value` identity is established.
+    // The cast preserves the shared borrow and its lifetime; it transfers no ownership.
     is_value::<T>().then(|| unsafe { &*std::ptr::from_ref(value).cast() })
 }
 
@@ -259,8 +280,8 @@ fn into_value(arena: &mut ArenaView<'_>, root: usize, numbers: Numbers) -> Resul
 
 /// What the parts of one `Value` are made from.
 struct ValueParts<'a> {
-    /// The arena's own list, to move unescaped text out of. The list is empty when threads
-    /// share the arena, and then text is copied.
+    /// The arena's owned escaped strings, available to move into the result.
+    /// The slice is empty when threads share the arena, so those strings are copied.
     strings: &'a mut [StringRef],
     numbers: Numbers,
     /// The layouts of the last objects with new keys. No room if the document hardly repeats
@@ -1139,7 +1160,9 @@ struct StreamLine {
     line: Line,
 }
 
-/// `BufRead::read_line` with a vectorized search. Returns whether the reader has ended.
+/// Appends one UTF-8 line, including its newline, using buffered byte searches.
+/// A true return means EOF was observed, possibly after a final unterminated line;
+/// a newline-terminated final line requires another call to observe EOF.
 fn read_line(reader: &mut dyn BufRead, line: &mut String) -> std::io::Result<bool> {
     let mut bytes = std::mem::take(line).into_bytes();
     let at_end = loop {

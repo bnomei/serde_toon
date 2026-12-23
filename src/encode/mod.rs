@@ -1,3 +1,8 @@
+//! TOON layout selection and output from an owned, preformatted document.
+//!
+//! All input values are collected before output begins so table headers can describe
+//! every row. Writer output is chunked at line boundaries, not streamed from Serde.
+
 mod document;
 
 use std::cell::Cell;
@@ -15,7 +20,7 @@ use crate::{EncodeOptions, Error, Indent, Result};
 /// Up to this many columns, comparing a key with all names is cheaper than hashing it.
 const LINEAR_COLUMNS: usize = 16;
 
-/// `to_writer` collects this many bytes before it calls the writer.
+/// Writer flush threshold, checked after each complete line; a line may exceed it.
 const WRITE_CHUNK: usize = 8 * 1024;
 /// Output that should fit in this many bytes is collected in `SCRATCH` and then copied.
 /// glibc may serve blocks up to this size from memory that another thread allocated. When
@@ -34,6 +39,8 @@ pub fn to_string<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Str
     to_vec(value, options).map(bytes_to_string)
 }
 
+/// Replaces `out`, reusing its allocation after validation and serialization succeed.
+/// Returned errors leave its previous contents unchanged; panics are not transactional.
 pub fn to_string_into<T: Serialize>(
     value: &T,
     options: &EncodeOptions,
@@ -41,13 +48,14 @@ pub fn to_string_into<T: Serialize>(
 ) -> Result<()> {
     validate_options(options)?;
     let document = serialize(value, options)?;
-    // Nothing below can fail, so `out` keeps its content when an error is returned.
+    // The in-memory sink returns no errors after this ownership transfer.
     let mut bytes = std::mem::take(out).into_bytes();
     bytes.clear();
     *out = bytes_to_string(encode_document_into(&document, options, bytes)?);
     Ok(())
 }
 
+/// Parses one complete JSON value, rejecting trailing non-whitespace before encoding.
 pub fn to_string_from_json_str(input: &str, options: &EncodeOptions) -> Result<String> {
     validate_options(options)?;
     let document = Document::from_json(input, options.delimiter.as_char())
@@ -66,6 +74,8 @@ pub fn to_vec<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Vec<u8
     encode_document(&serialize(value, options)?, options)
 }
 
+/// Collects the value before writing, then sends complete-line chunks with `write_all`.
+/// A write error may leave partial output; the caller's writer is not flushed.
 pub fn to_writer<T: Serialize, W: Write>(
     mut writer: W,
     value: &T,
@@ -140,7 +150,8 @@ fn encode_document_into(
 }
 
 fn estimate_len(document: &Document) -> usize {
-    // Every byte of text is written once per use. The rest is mostly separators.
+    // Allocation heuristic, not a bound: shared keys can be emitted repeatedly, while
+    // discarded duplicate values and unused delimiters can leave text that is never emitted.
     document.text.len() + document.nodes.len() * 2
 }
 
@@ -149,7 +160,8 @@ fn bytes_to_string(bytes: Vec<u8>) -> String {
         std::str::from_utf8(&bytes).is_ok(),
         "encoder emitted non-utf8 bytes"
     );
-    // The encoder copies whole `str`s and adds only ASCII.
+    // SAFETY: Scalar and key ranges contain complete UTF-8 strings. Escaping replaces
+    // only ASCII bytes, and layout adds only ASCII (including the supported delimiters).
     unsafe { String::from_utf8_unchecked(bytes) }
 }
 
@@ -197,7 +209,8 @@ enum Table {
     Grid(Grid),
 }
 
-/// The cells of rows that differ in key order or hold nested objects.
+/// Header-ordered cells for rows not recognized by shared key-list identity.
+/// Nested objects can occur in either this layout or a uniform table.
 struct Grid {
     /// Keys of the first row.
     names: Vec<usize>,
@@ -232,6 +245,8 @@ impl Iterator for Children<'_> {
     }
 }
 
+/// Borrows a completed document; all node, key, and grid indices refer to it.
+/// Collection must be finished before encoding, and its delimiter must match the options.
 struct Encoder<'d, S> {
     document: &'d Document,
     delimiter: char,
@@ -427,7 +442,8 @@ impl<'d, S: Sink> Encoder<'d, S> {
             return;
         };
         let last = row + size - 1;
-        // No container in a row is empty, so scalars come first and last below the objects.
+        // Table recognition excludes arrays and empty objects, so descending past the
+        // leading objects reaches a scalar, and the subtree's final node is also a scalar.
         let mut first = row + 1;
         while !self.node(first).is_scalar() {
             first += 1;
@@ -533,7 +549,9 @@ impl<'d, S: Sink> Encoder<'d, S> {
             .any(|(_, value)| matches!(self.node(value), Node::Array { .. }))
     }
 
-    /// Lines up rows of equal length by key, following the order of the first row.
+    /// Lines up nonempty `rows` by key, following the first row's order at every level.
+    /// Completed objects have unique keys, so equal lengths and successful key lookups
+    /// fill every cell exactly once. Empty objects, arrays, and incompatible columns fail.
     fn grid(&self, rows: &[usize]) -> Option<Grid> {
         let first = self.children(rows[0]);
         let columns = first.left;
@@ -659,7 +677,9 @@ impl<'d, S: Sink> Encoder<'d, S> {
         }
     }
 
-    /// Writes the text from one scalar to another, which has the delimiters in place.
+    /// Copies an inclusive scalar range whose container is marked `dense`.
+    /// That flag guarantees the text contains only row scalars and their delimiters,
+    /// with no intervening key text, array boundaries, or failed values.
     fn append_scalars(&mut self, first: usize, last: usize) {
         if let (Node::Scalar { start, .. }, Node::Scalar { start: end, len }) =
             (self.node(first), self.node(last))

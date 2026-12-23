@@ -1,4 +1,8 @@
-//! Serde-compatible TOON v4.1 encoder/decoder.
+//! Encode Serde values as TOON 4.1 and decode TOON into owned Rust types.
+//!
+//! Use [`from_str`] for a known type or [`decode_to_value`] for a dynamic document
+//! with normalized numbers. [`from_reader_streaming`] avoids buffering the source
+//! text, but still builds the whole decoded document before returning.
 //!
 //! # Examples
 //!
@@ -139,18 +143,22 @@ pub use serde_json::Value;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Encode one TOON document with two-space indentation and comma delimiters.
 pub fn to_string<T: Serialize>(value: &T) -> Result<String> {
     to_string_with_options(value, &EncodeOptions::default())
 }
 
+/// Encode one TOON document with the requested indentation and delimiter.
 pub fn to_string_with_options<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<String> {
     encode::to_string(value, options)
 }
 
+/// Replace `out` with TOON, reusing its allocation. Serialization errors leave it unchanged.
 pub fn to_string_into<T: Serialize>(value: &T, out: &mut String) -> Result<()> {
     to_string_into_with_options(value, &EncodeOptions::default(), out)
 }
 
+/// Like [`to_string_into`], with explicit formatting. Invalid options leave `out` unchanged.
 pub fn to_string_into_with_options<T: Serialize>(
     value: &T,
     options: &EncodeOptions,
@@ -159,10 +167,12 @@ pub fn to_string_into_with_options<T: Serialize>(
     encode::to_string_into(value, options, out)
 }
 
+/// Convert JSON text to TOON without requiring the caller to parse a [`Value`].
 pub fn to_string_from_json_str(input: &str) -> Result<String> {
     to_string_from_json_str_with_options(input, &EncodeOptions::default())
 }
 
+/// Convert JSON text to TOON with explicit formatting. Invalid JSON is a serialization error.
 pub fn to_string_from_json_str_with_options(
     input: &str,
     options: &EncodeOptions,
@@ -170,18 +180,23 @@ pub fn to_string_from_json_str_with_options(
     encode::to_string_from_json_str(input, options)
 }
 
+/// Return the UTF-8 bytes of the document produced by [`to_string`].
 pub fn to_vec<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     to_vec_with_options(value, &EncodeOptions::default())
 }
 
+/// Return the UTF-8 bytes of the document produced by [`to_string_with_options`].
 pub fn to_vec_with_options<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Vec<u8>> {
     encode::to_vec(value, options)
 }
 
+/// Collect the document in memory, then write TOON in chunks.
+/// A write error can leave a partial document. The caller owns flushing the writer.
 pub fn to_writer<T: Serialize, W: Write>(writer: W, value: &T) -> Result<()> {
     to_writer_with_options(writer, value, &EncodeOptions::default())
 }
 
+/// Like [`to_writer`], with explicit formatting. Serialization finishes before the first write.
 pub fn to_writer_with_options<T: Serialize, W: Write>(
     writer: W,
     value: &T,
@@ -190,10 +205,12 @@ pub fn to_writer_with_options<T: Serialize, W: Write>(
     encode::to_writer(writer, value, options)
 }
 
+/// Decode TOON into an owned type with strict count and row-width checks.
 pub fn from_str<T: DeserializeOwned>(input: &str) -> Result<T> {
     from_str_with_options(input, &DecodeOptions::default())
 }
 
+/// Decode TOON with explicit indentation and strictness settings.
 pub fn from_str_with_options<T: DeserializeOwned>(
     input: &str,
     options: &DecodeOptions,
@@ -201,11 +218,14 @@ pub fn from_str_with_options<T: DeserializeOwned>(
     decode::from_str(input, options)
 }
 
+/// Decode a root array in input order. Large documents can distribute element
+/// deserialization across Rayon workers after parsing.
 #[cfg(feature = "parallel")]
 pub fn from_str_parallel<T: DeserializeOwned + Send>(input: &str) -> Result<Vec<T>> {
     from_str_parallel_with_options(input, &DecodeOptions::default())
 }
 
+/// Like [`from_str_parallel`], with explicit decoding options.
 #[cfg(feature = "parallel")]
 pub fn from_str_parallel_with_options<T: DeserializeOwned + Send>(
     input: &str,
@@ -214,10 +234,12 @@ pub fn from_str_parallel_with_options<T: DeserializeOwned + Send>(
     decode::from_str_parallel(input, options)
 }
 
+/// Check that the bytes are UTF-8, then decode them as TOON with [`from_str`].
 pub fn from_slice<T: DeserializeOwned>(input: &[u8]) -> Result<T> {
     from_slice_with_options(input, &DecodeOptions::default())
 }
 
+/// Decode UTF-8 TOON bytes with explicit decoding options.
 pub fn from_slice_with_options<T: DeserializeOwned>(
     input: &[u8],
     options: &DecodeOptions,
@@ -248,10 +270,13 @@ pub fn from_reader_with_options<T: DeserializeOwned, R: Read>(
     decode::from_reader(reader, options)
 }
 
+/// Read TOON line by line until EOF. The decoder builds a complete [`Value`]
+/// before converting it to `T`, so this does not yield individual rows.
 pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(reader: R) -> Result<T> {
     from_reader_streaming_with_options(reader, &DecodeOptions::default())
 }
 
+/// Like [`from_reader_streaming`], with explicit decoding options.
 pub fn from_reader_streaming_with_options<T: DeserializeOwned, R: BufRead>(
     reader: R,
     options: &DecodeOptions,
@@ -259,18 +284,23 @@ pub fn from_reader_streaming_with_options<T: DeserializeOwned, R: BufRead>(
     decode::from_reader_streaming(reader, options)
 }
 
+/// Decode TOON with normalized numbers. For example, `-0` becomes integer `0`,
+/// whereas `from_str::<Value>` preserves floating-point negative zero.
 pub fn decode_to_value(input: &str) -> Result<Value> {
     decode_to_value_with_options(input, &DecodeOptions::default())
 }
 
+/// Apply [`decode_to_value`] number normalization with explicit TOON parsing options.
 pub fn decode_to_value_with_options(input: &str, options: &DecodeOptions) -> Result<Value> {
     decode::from_str_canonical(input, options)
 }
 
+/// Parse JSON or TOON and normalize numbers. Ambiguous input is tried as JSON first.
 pub fn decode_to_value_auto<S: AsRef<str>>(input: S) -> Result<Value> {
     decode_to_value_auto_with_options(input, &DecodeOptions::default())
 }
 
+/// Like [`decode_to_value_auto`]. The options apply only to the TOON parser.
 pub fn decode_to_value_auto_with_options<S: AsRef<str>>(
     input: S,
     options: &DecodeOptions,
@@ -447,10 +477,13 @@ fn canonicalize_number(number: &mut serde_json::Number) {
     }
 }
 
+/// Check TOON syntax and reject trailing ASCII spaces on non-comment lines.
+/// This does not require the encoder's canonical spelling.
 pub fn validate_str(input: &str) -> Result<()> {
     validate_str_with_options(input, &DecodeOptions::default())
 }
 
+/// Apply [`validate_str`] checks with explicit indentation and strictness settings.
 pub fn validate_str_with_options(input: &str, options: &DecodeOptions) -> Result<()> {
     decode::validate_str(input, options)
 }
@@ -458,7 +491,8 @@ pub fn validate_str_with_options(input: &str, options: &DecodeOptions) -> Result
 #[macro_export]
 /// Parse a JSON or TOON string into a `serde_json::Value`, or encode values into TOON.
 ///
-/// This macro calls `decode_to_value_auto`, returning a `Result<Value>`.
+/// The unprefixed form calls [`decode_to_value_auto`]. The `encode:` and
+/// `encode_json:` forms return TOON text instead.
 ///
 /// # Examples
 ///

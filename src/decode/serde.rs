@@ -1,3 +1,8 @@
+//! Serde visitor adapter over parser-produced arena nodes.
+//!
+//! Strings and bytes are offered as transient borrows, not `visit_borrowed_*`:
+//! escaped strings belong to the temporary arena rather than to the input alone.
+
 use std::fmt;
 
 use serde::de::value::MapAccessDeserializer;
@@ -5,12 +10,16 @@ use serde::de::{self, Error as _, IntoDeserializer, MapAccess, SeqAccess, Visito
 
 use crate::arena::{ArenaView, NodeData, NodeKind};
 
+/// Reads one valid arena node without consuming its storage. The arena borrow
+/// covers both input spans and arena-owned strings for the visitor's duration.
 pub struct ArenaDeserializer<'a> {
     arena: &'a ArenaView<'a>,
     node_index: usize,
 }
 
 impl<'a> ArenaDeserializer<'a> {
+    /// Selects a parser-produced node. Its index and all descendant node indices
+    /// must be valid; malformed arenas can panic when nodes are accessed.
     pub fn new(arena: &'a ArenaView<'a>, node_index: usize) -> Self {
         Self { arena, node_index }
     }
@@ -399,7 +408,8 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
                     .ok_or_else(|| Self::Error::custom("invalid string span"))?;
                 visitor.visit_enum(variant.into_deserializer())
             }
-            // The key is the variant and the value its content.
+            // Externally tagged enum: the sole key names the variant and its value
+            // carries the payload. Unit variants also accept a string node above.
             NodeKind::Object if node.child_len == 1 => {
                 let entry = ObjectAccess::new(self.arena, node.first_child, node.child_len);
                 visitor.visit_enum(MapAccessDeserializer::new(entry))
@@ -468,6 +478,8 @@ where
     }
 }
 
+/// Map cursor following Serde's alternating key/value protocol. Reading a key
+/// leaves the cursor in place; reading its value advances it exactly once.
 struct ObjectAccess<'a> {
     arena: &'a ArenaView<'a>,
     start: usize,
@@ -569,6 +581,8 @@ fn parse_f64(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<f64, Ar
         .map_err(|_| ArenaDeError::custom("invalid f64"))
 }
 
+// Wide integer conversions use the original lexeme, including for cached values.
+// This also preserves range checking for numbers too large for the cache.
 fn parse_i128(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<i128, ArenaDeError> {
     let s = parse_number_str(arena, node)?;
     s.parse::<i128>()
