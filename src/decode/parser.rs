@@ -1564,7 +1564,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let id = if keys.len() <= LINEAR_KEYS {
             keys.iter().position(|other| other == key)?
         } else if keys.len() <= TAGGED_KEYS {
-            let tag = key_tag(key);
+            let tag = key_tag(key.as_bytes());
             let mut tags = self.lists.key_tags.iter().zip(keys);
             tags.position(|(other, text)| *other == tag && text == key)?
         } else {
@@ -1593,7 +1593,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         self.arena.keys.push(key);
         if (LINEAR_KEYS..TAGGED_KEYS).contains(&id) {
             let untagged = &self.arena.keys[self.lists.key_tags.len()..];
-            let tags = untagged.iter().map(|key| key_tag(key));
+            let tags = untagged.iter().map(|key| key_tag(key.as_bytes()));
             self.lists.key_tags.extend(tags);
         } else if id == TAGGED_KEYS {
             self.key_lookup

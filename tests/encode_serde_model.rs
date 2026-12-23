@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use rstest::rstest;
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 
 /// Repeats a key, as `#[serde(flatten)]` can. The last value wins, in first position.
@@ -51,7 +51,7 @@ enum Shape {
 
 #[rstest]
 #[case::repeated_key(Repeated(3))]
-#[case::repeated_key_in_a_wide_map(Repeated(40))]
+#[case::repeated_key_in_a_wide_map(Repeated(100))]
 #[case::rows_with_repeated_keys([Repeated(3), Repeated(3), Repeated(2)])]
 #[case::integer_keys(BTreeMap::from([(-1, "a"), (2, "b")]))]
 #[case::bool_keys(BTreeMap::from([(false, 1.5), (true, f64::NAN)]))]
@@ -74,4 +74,33 @@ fn reports_unsupported_values_like_serde_json() {
 
     let err = serde_toon::to_string(&u128::MAX).unwrap_err();
     assert_eq!(err.message, "serialize failed: number out of range");
+}
+
+#[rstest]
+#[case::equal_size_but_other_nesting(
+    r#"[{"a":{"x":1,"y":2},"b":3},{"a":{"x":4,"y":5,"z":6}}]"#,
+    "[2]:\n  - a:\n      x: 1\n      y: 2\n    b: 3\n  - a:\n      x: 4\n      y: 5\n      z: 6"
+)]
+#[case::repeated_key_after_the_keys_of_another_object(
+    r#"[{"p":{"a":1,"b":2},"q":{"a":1,"b":2,"a":3}},{"p":{"a":4,"b":5,"a":6},"q":{"a":7,"b":8}}]"#,
+    "[2]{p{a,b},q{a,b}}:\n  1,2,3,2\n  6,5,7,8"
+)]
+fn tells_similar_rows_apart(#[case] json: &str, #[case] toon: &str) {
+    assert_eq!(serde_toon::to_string_from_json_str(json).unwrap(), toon);
+}
+
+#[test]
+fn tells_field_names_apart_that_start_at_one_address() {
+    struct Row(&'static str);
+    impl Serialize for Row {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut row = serializer.serialize_struct("Row", 1)?;
+            row.serialize_field(self.0, &1)?;
+            row.end()
+        }
+    }
+    static NAME: &str = "identity";
+    let rows = [Row(&NAME[..2]), Row(NAME)];
+    let toon = serde_toon::to_string(&rows).unwrap();
+    assert_eq!(toon, "[2]:\n  - id: 1\n  - identity: 1");
 }

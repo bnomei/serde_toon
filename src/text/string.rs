@@ -237,8 +237,7 @@ pub fn is_canonical_unquoted_key(key: &str) -> bool {
 }
 
 /// Equal keys have equal tags. Different keys mostly differ in length or in their last bytes.
-pub(crate) fn key_tag(key: &str) -> u64 {
-    let bytes = key.as_bytes();
+pub(crate) fn key_tag(bytes: &[u8]) -> u64 {
     let tail = if let Some(tail) = bytes.last_chunk() {
         u64::from_le_bytes(*tail)
     } else if let (Some(head), Some(tail)) = (bytes.first_chunk(), bytes.last_chunk()) {

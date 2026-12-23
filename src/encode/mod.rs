@@ -7,9 +7,8 @@ use std::io::Write;
 use serde::Serialize;
 use serde_json::Value;
 
-use self::document::{Document, Node};
-use crate::num::number::append_f64;
-use crate::text::string::{analyze_string, escape_string_into_bytes};
+use self::document::{Document, Key, Node};
+use crate::text::string::escape_string_into_bytes;
 use crate::{EncodeOptions, Error, Indent, Result};
 
 /// `to_writer` collects this many bytes before it calls the writer.
@@ -37,7 +36,7 @@ pub fn to_string_into<T: Serialize>(
     out: &mut String,
 ) -> Result<()> {
     validate_options(options)?;
-    let document = serialize(value)?;
+    let document = serialize(value, options)?;
     // Nothing below can fail, so `out` keeps its content when an error is returned.
     let mut bytes = std::mem::take(out).into_bytes();
     bytes.clear();
@@ -47,20 +46,20 @@ pub fn to_string_into<T: Serialize>(
 
 pub fn to_string_from_json_str(input: &str, options: &EncodeOptions) -> Result<String> {
     validate_options(options)?;
-    let document = Document::from_json(input)
+    let document = Document::from_json(input, options.delimiter.as_char())
         .map_err(|err| Error::serialize_with_source(format!("invalid json: {err}"), err))?;
     encode_document(&document, options).map(bytes_to_string)
 }
 
 pub(crate) fn value_to_string(value: &Value, options: &EncodeOptions) -> Result<String> {
     validate_options(options)?;
-    let document = Document::from_value(value);
+    let document = Document::from_value(value, options.delimiter.as_char());
     encode_document(&document, options).map(bytes_to_string)
 }
 
 pub fn to_vec<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Vec<u8>> {
     validate_options(options)?;
-    encode_document(&serialize(value)?, options)
+    encode_document(&serialize(value, options)?, options)
 }
 
 pub fn to_writer<T: Serialize, W: Write>(
@@ -69,7 +68,7 @@ pub fn to_writer<T: Serialize, W: Write>(
     options: &EncodeOptions,
 ) -> Result<()> {
     validate_options(options)?;
-    let document = serialize(value)?;
+    let document = serialize(value, options)?;
     let mut encoder = Encoder::new(&document, options, take_scratch(), Writer(writer));
     encoder.encode_root()?;
     encoder.sink.write(&mut encoder.out)?;
@@ -99,8 +98,8 @@ fn validate_options(options: &EncodeOptions) -> Result<()> {
     Ok(())
 }
 
-fn serialize<T: Serialize>(value: &T) -> Result<Document> {
-    Document::from_serialize(value)
+fn serialize<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Document> {
+    Document::from_serialize(value, options.delimiter.as_char())
         .map_err(|err| Error::serialize_with_source(format!("serialize failed: {err}"), err))
 }
 
@@ -177,17 +176,14 @@ impl<W: Write> Sink for Writer<W> {
 
 /// The columns of a tabular array or keyed object.
 enum Table {
-    /// Every row repeats the first row's keys in order and holds only scalars.
-    Flat {
-        first: usize,
-        columns: usize,
-    },
+    /// Every row has the keys of this row in order, in nested objects too.
+    Uniform(usize),
     Grid(Grid),
 }
 
 /// The cells of rows that differ in key order or hold nested objects.
 struct Grid {
-    /// Key nodes of the first row.
+    /// Keys of the first row.
     names: Vec<usize>,
     /// Value nodes in header order, row by row.
     cells: Vec<usize>,
@@ -195,13 +191,13 @@ struct Grid {
     children: Vec<Option<Grid>>,
 }
 
-/// The values of a container, each with its key node when the container is an object.
+/// The values of a container, each with its key when the container is an object.
 #[derive(Clone)]
 struct Children<'d> {
-    nodes: &'d [Node],
+    document: &'d Document,
     at: usize,
     left: usize,
-    keyed: bool,
+    key: Option<usize>,
 }
 
 impl Iterator for Children<'_> {
@@ -209,9 +205,9 @@ impl Iterator for Children<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.left = self.left.checked_sub(1)?;
-        let key = self.keyed.then_some(self.at);
-        let value = self.at + usize::from(self.keyed);
-        self.at = value + self.nodes[value].size();
+        let (key, value) = (self.key, self.at);
+        self.at += self.document.nodes[value].size();
+        self.key = key.map(|key| self.document.keys[key].next as usize);
         Some((key, value))
     }
 
@@ -247,16 +243,16 @@ impl<'d, S: Sink> Encoder<'d, S> {
     }
 
     fn children(&self, at: usize) -> Children<'d> {
-        let (left, keyed) = match self.node(at) {
-            Node::Array { len, .. } => (len, false),
-            Node::Object { len, .. } => (len, true),
-            _ => (0, false),
+        let (left, key) = match self.node(at) {
+            Node::Array { len, .. } => (len, None),
+            Node::Object { len, keys, .. } => (len, Some(keys as usize)),
+            _ => (0, None),
         };
         Children {
-            nodes: &self.document.nodes,
+            document: self.document,
             at: at + 1,
             left,
-            keyed,
+            key,
         }
     }
 
@@ -338,24 +334,16 @@ impl<'d, S: Sink> Encoder<'d, S> {
             return self.encode_rows(at, &table, level + 1);
         }
 
-        let children = self.children(at);
         self.out.push(b':');
-        if children
-            .clone()
-            .all(|(_, value)| self.node(value).is_scalar())
-        {
-            for (index, (_, value)) in children.enumerate() {
-                self.out.push(if index == 0 {
-                    b' '
-                } else {
-                    self.delimiter as u8
-                });
-                self.append_scalar(value);
+        if let Node::Array { flat: true, .. } = self.node(at) {
+            if len > 0 {
+                self.out.push(b' ');
+                self.append_scalars(at + 1, at + len);
             }
             return self.finish_line();
         }
         self.finish_line()?;
-        for (_, value) in children {
+        for (_, value) in self.children(at) {
             self.encode_list_item(value, level + 1)?;
         }
         Ok(())
@@ -402,20 +390,35 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 self.out.extend_from_slice(b": ");
             }
             match table {
-                Table::Flat { columns, .. } => {
-                    for column in 0..*columns {
-                        if column > 0 {
-                            self.out.push(self.delimiter as u8);
-                        }
-                        // Scalars take one node each, so cells alternate with keys.
-                        self.append_scalar(row + 2 + 2 * column);
-                    }
-                }
+                Table::Uniform(_) => self.append_row(row),
                 Table::Grid(grid) => self.append_grid_row(grid, index, true),
             }
             self.finish_line()?;
         }
         Ok(())
+    }
+
+    /// Writes the scalars of a row of a uniform table.
+    fn append_row(&mut self, row: usize) {
+        let Node::Object { dense, size, .. } = self.node(row) else {
+            return;
+        };
+        let last = row + size - 1;
+        // No container in a row is empty, so scalars come first and last below the objects.
+        let mut first = row + 1;
+        while !self.node(first).is_scalar() {
+            first += 1;
+        }
+        if dense {
+            return self.append_scalars(first, last);
+        }
+        self.append_scalar(first);
+        for at in first + 1..=last {
+            if self.node(at).is_scalar() {
+                self.out.push(self.delimiter as u8);
+                self.append_scalar(at);
+            }
+        }
     }
 
     fn append_grid_row(&mut self, grid: &Grid, row: usize, first: bool) {
@@ -445,20 +448,30 @@ impl<'d, S: Sink> Encoder<'d, S> {
         let rows = self.children(at);
         let (_, first) = rows.clone().next()?;
         let Node::Object {
-            flat, shape, len, ..
+            flat, keys, len, ..
         } = self.node(first)
         else {
             return None;
         };
-        let same_as_first = |row| {
-            matches!(self.node(row), Node::Object { flat: true, shape: other, .. }
-                if other == shape)
+        let same_as_first = |row| match self.node(row) {
+            Node::Object {
+                flat: true,
+                keys: other_keys,
+                len: other_len,
+                ..
+            } => other_keys == keys && other_len == len,
+            _ => false,
         };
-        if flat && len > 0 && shape != 0 && rows.clone().all(|(_, row)| same_as_first(row)) {
-            return Some(Table::Flat {
-                first,
-                columns: len,
-            });
+        let uniform = if flat {
+            len > 0 && rows.clone().all(|(_, row)| same_as_first(row))
+        } else {
+            // Rows of different sizes end this at once. Looking through the first row before
+            // that would cost its whole size again at every level of a deep document.
+            let mut others = rows.clone().skip(1);
+            others.all(|(_, row)| self.is_uniform(first, row)) && self.is_row(first)
+        };
+        if uniform {
+            return Some(Table::Uniform(first));
         }
         // Most arrays that are not tables hold an array or differ in length.
         let could_be_row =
@@ -468,6 +481,33 @@ impl<'d, S: Sink> Encoder<'d, S> {
         }
         let rows: Vec<usize> = rows.map(|(_, row)| row).collect();
         self.grid(&rows).map(Table::Grid)
+    }
+
+    /// Whether all containers in `object` are objects with keys.
+    fn is_row(&self, object: usize) -> bool {
+        let nodes = &self.document.nodes[object..];
+        nodes[..nodes[0].size()].iter().all(|node| match *node {
+            Node::Scalar { .. } => true,
+            Node::Array { .. } | Node::Open { .. } => false,
+            Node::Object { len, .. } => len > 0,
+        })
+    }
+
+    /// Whether two objects have the same keys in the same order, in nested objects too.
+    fn is_uniform(&self, first: usize, other: usize) -> bool {
+        let same = |(first, other): (&Node, &Node)| match (*first, *other) {
+            (Node::Object { keys, len, .. }, other) => {
+                matches!(other, Node::Object { keys: other_keys, len: other_len, .. }
+                    if other_keys == keys && other_len == len)
+            }
+            (_, other) => other.is_scalar(),
+        };
+        let size = self.node(first).size();
+        self.node(other).size() == size
+            && self.document.nodes[first..first + size]
+                .iter()
+                .zip(&self.document.nodes[other..other + size])
+                .all(same)
     }
 
     fn holds_array(&self, object: usize) -> bool {
@@ -485,12 +525,6 @@ impl<'d, S: Sink> Encoder<'d, S> {
         let names: Vec<usize> = first
             .map(|(key, _)| key.expect("a row is an object"))
             .collect();
-        // Rows of the same shape have the first row's keys in order.
-        let shape = |row| match self.node(row) {
-            Node::Object { shape, .. } => shape,
-            _ => 0,
-        };
-        let first_shape = shape(rows[0]);
         let mut positions = None;
         let mut cells = vec![0; rows.len() * columns];
         for (&row, cells) in rows.iter().zip(cells.chunks_exact_mut(columns)) {
@@ -498,23 +532,19 @@ impl<'d, S: Sink> Encoder<'d, S> {
             if entries.left != columns {
                 return None;
             }
-            if first_shape != 0 && shape(row) == first_shape {
-                for (cell, (_, value)) in cells.iter_mut().zip(entries) {
-                    *cell = value;
-                }
-                continue;
-            }
             for (index, (key, value)) in entries.enumerate() {
-                let key = self.document.string(key?);
-                let column = if key == self.document.string(names[index]) {
+                let key = key?;
+                let column = if key == names[index]
+                    || self.document.key(key) == self.document.key(names[index])
+                {
                     index
                 } else {
                     *positions
                         .get_or_insert_with(|| {
-                            let names = names.iter().map(|&name| self.document.string(name));
+                            let names = names.iter().map(|&name| self.document.key(name));
                             names.zip(0..).collect::<HashMap<_, _>>()
                         })
-                        .get(key)?
+                        .get(self.document.key(key))?
                 };
                 cells[column] = value;
             }
@@ -554,18 +584,23 @@ impl<'d, S: Sink> Encoder<'d, S> {
 
     fn append_fields(&mut self, table: &Table) {
         match table {
-            Table::Flat { first, .. } => {
-                self.out.push(b'{');
-                for (index, (key, _)) in self.children(*first).enumerate() {
-                    if index > 0 {
-                        self.out.push(self.delimiter as u8);
-                    }
-                    self.append_key(key.expect("a row is an object"));
-                }
-                self.out.push(b'}');
-            }
+            Table::Uniform(first) => self.append_uniform_fields(*first),
             Table::Grid(grid) => self.append_grid_fields(grid),
         }
+    }
+
+    fn append_uniform_fields(&mut self, row: usize) {
+        self.out.push(b'{');
+        for (index, (key, value)) in self.children(row).enumerate() {
+            if index > 0 {
+                self.out.push(self.delimiter as u8);
+            }
+            self.append_key(key.expect("a row is an object"));
+            if !self.node(value).is_scalar() {
+                self.append_uniform_fields(value);
+            }
+        }
+        self.out.push(b'}');
     }
 
     fn append_grid_fields(&mut self, grid: &Grid) {
@@ -583,58 +618,39 @@ impl<'d, S: Sink> Encoder<'d, S> {
     }
 
     fn append_key(&mut self, at: usize) {
-        let Node::Key {
+        let Key {
             start,
             len,
             needs_quotes,
-        } = self.node(at)
-        else {
-            unreachable!("node {at} is not a key");
-        };
+            ..
+        } = self.document.keys[at];
+        let key = &self.document.text[start..start + len];
         if !needs_quotes {
-            // Copying bytes spares `string`'s character boundary checks.
-            self.out
-                .extend_from_slice(&self.document.text.as_bytes()[start..start + len]);
+            self.out.extend_from_slice(key);
         } else {
-            let key = self.document.string(at);
             self.out.push(b'"');
-            escape_string_into_bytes(&mut self.out, key);
+            escape_string_into_bytes(
+                &mut self.out,
+                std::str::from_utf8(key).expect("a key is text"),
+            );
             self.out.push(b'"');
+        }
+    }
+
+    /// Writes the text from one scalar to another, which has the delimiters in place.
+    fn append_scalars(&mut self, first: usize, last: usize) {
+        if let (Node::Scalar { start, .. }, Node::Scalar { start: end, len }) =
+            (self.node(first), self.node(last))
+        {
+            self.out
+                .extend_from_slice(&self.document.text[start..end + len]);
         }
     }
 
     fn append_scalar(&mut self, at: usize) {
-        match self.node(at) {
-            Node::Bool(true) => self.out.extend_from_slice(b"true"),
-            Node::Bool(false) => self.out.extend_from_slice(b"false"),
-            Node::Int(value) => self
-                .out
-                .extend_from_slice(itoa::Buffer::new().format(value).as_bytes()),
-            Node::Uint(value) => self
-                .out
-                .extend_from_slice(itoa::Buffer::new().format(value).as_bytes()),
-            Node::Float(value) => append_f64(&mut self.out, value),
-            Node::String { start, len } => {
-                self.append_string(&self.document.text[start..start + len]);
-            }
-            Node::Null | Node::Key { .. } | Node::Array { .. } | Node::Object { .. } => {
-                self.out.extend_from_slice(b"null");
-            }
-        }
-    }
-
-    fn append_string(&mut self, value: &str) {
-        let (needs_quote, needs_escape) = analyze_string(value, self.delimiter);
-        if needs_quote {
-            self.out.push(b'"');
-        }
-        if needs_escape {
-            escape_string_into_bytes(&mut self.out, value);
-        } else {
-            self.out.extend_from_slice(value.as_bytes());
-        }
-        if needs_quote {
-            self.out.push(b'"');
+        if let Node::Scalar { start, len } = self.node(at) {
+            self.out
+                .extend_from_slice(&self.document.text[start..start + len]);
         }
     }
 
