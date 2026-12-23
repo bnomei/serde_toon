@@ -11,7 +11,6 @@ use ::serde::de::DeserializeOwned;
 use memchr::{memchr, memchr2, memchr3, memchr_iter};
 use serde_json::{Map, Value};
 use smallvec::SmallVec;
-use smol_str::SmolStr;
 
 use crate::arena::{ArenaView, NodeData, NodeKind, Pair};
 use crate::{DecodeOptions, Error, Indent, Location, Result};
@@ -245,19 +244,18 @@ impl Decoder {
         {
             return Ok(array);
         }
-        if let Some(header) = self
+        if let Some(mut header) = self
             .parse_array_header(line)
             .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, line, err))?
         {
-            if let Some(key) = header.key.as_ref() {
+            if let Some(key) = header.key.take() {
                 let value = self.build_array_value(&header).map_err(|err| {
                     self.attach_location_for_slice(line_meta, line_idx, line, err)
                 })?;
                 let mut map = Map::new();
-                self.insert_key_value(&mut map, key.clone(), value)
-                    .map_err(|err| {
-                        self.attach_location_for_slice(line_meta, line_idx, line, err)
-                    })?;
+                self.insert_key_value(&mut map, key, value).map_err(|err| {
+                    self.attach_location_for_slice(line_meta, line_idx, line, err)
+                })?;
                 return Ok(Value::Object(map));
             }
         }
@@ -468,17 +466,12 @@ impl Decoder {
         parse_number_token(token)
     }
 
-    fn parse_key_token(&self, token: &str) -> Result<KeyToken> {
+    fn parse_key_token(&self, token: &str) -> Result<String> {
         let token = trim_ascii(token);
         if token.starts_with('"') {
-            let value = self.parse_quoted(token)?;
-            Ok(KeyToken {
-                value: SmolStr::new(value.as_str()),
-            })
+            self.parse_quoted(token)
         } else {
-            Ok(KeyToken {
-                value: SmolStr::new(token),
-            })
+            Ok(token.to_string())
         }
     }
 
@@ -718,7 +711,7 @@ impl Decoder {
             } else {
                 (token, None)
             };
-            let key = self.parse_key_token(name)?.value.to_string();
+            let key = self.parse_key_token(name)?;
             if fields.row.insert(key.clone(), Value::Null).is_some() && self.strict {
                 return Err(Error::decode("duplicate field name"));
             }
@@ -942,13 +935,13 @@ impl Decoder {
     fn insert_key_value(
         &self,
         map: &mut Map<String, Value>,
-        key: KeyToken,
+        key: String,
         value: Value,
     ) -> Result<()> {
-        if self.strict && map.contains_key(key.value.as_str()) {
+        // The strict decoder stops here, so the map may already hold the new value.
+        if map.insert(key, value).is_some() && self.strict {
             return Err(Error::decode("duplicate object key"));
         }
-        map.insert(key.value.to_string(), value);
         Ok(())
     }
 
@@ -1034,13 +1027,8 @@ impl Decoder {
     }
 }
 
-#[derive(Clone)]
-struct KeyToken {
-    value: SmolStr,
-}
-
 struct HeaderLine<'a> {
-    key: Option<KeyToken>,
+    key: Option<String>,
     len: usize,
     delimiter: char,
     keyed: bool,
@@ -1343,8 +1331,8 @@ impl Decoder {
                     return Err(self.attach_location_for_slice(&line.line, line.idx, content, err));
                 }
             };
-            if let Some(header) = header {
-                let key = header.key.as_ref().ok_or_else(|| {
+            if let Some(mut header) = header {
+                let key = header.key.take().ok_or_else(|| {
                     self.attach_location_for_slice(
                         &line.line,
                         line.idx,
@@ -1357,7 +1345,7 @@ impl Decoder {
                     .map_err(|err| {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
-                self.insert_key_value(&mut map, key.clone(), parsed.value)
+                self.insert_key_value(&mut map, key, parsed.value)
                     .map_err(|err| {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
@@ -1763,8 +1751,8 @@ impl Decoder {
                 return Err(self.attach_location_for_slice(line_meta, line_idx, item_content, err));
             }
         };
-        if let Some(header) = header {
-            if header.key.is_none() {
+        if let Some(mut header) = header {
+            let Some(key) = header.key.take() else {
                 if header.fields.is_some() {
                     return Err(self.attach_location_for_slice(
                         line_meta,
@@ -1779,15 +1767,7 @@ impl Decoder {
                         self.attach_location_for_slice(line_meta, line_idx, item_content, err)
                     })?;
                 return Ok(parsed.value);
-            }
-            let key = header.key.clone().ok_or_else(|| {
-                self.attach_location_for_slice(
-                    line_meta,
-                    line_idx,
-                    item_content,
-                    Error::decode("array header missing key in object context"),
-                )
-            })?;
+            };
             let array_base_level = item_level + 1;
             let parsed = self
                 .parse_array_from_header_stream(&header, stream, array_base_level)
