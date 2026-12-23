@@ -9,7 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0] - 2026-12-23
 
-The library and CLI still target the TOON 4.1 Working Draft. See the [release benchmarks](README.md#benchmarks) for timings against 0.3.0 and the official Rust implementation.
+The library and CLI still target the TOON 4.1 Working Draft.
+
+### Performance
+
+Compared with 0.3.0, median time per document fell across two [benchmark runs](https://github.com/bnomei/serde_toon/tree/serde_toon_format-v0.4.0#benchmarks) with opposite implementation orders:
+
+| Fixture | Encoding time reduction | Decoding time reduction |
+| --- | ---: | ---: |
+| 100 GitHub repositories (typed) | 85–86% | 39–40% |
+| Peanuts Universe (`serde_json::Value`) | 83–85% | 33–35% |
 
 ### Changed
 
