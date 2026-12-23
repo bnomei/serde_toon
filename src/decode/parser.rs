@@ -7,6 +7,7 @@ use smol_str::SmolStr;
 
 use crate::arena::{ArenaView, Node, NodeData, NodeKind, Pair, Span, StringRef};
 use crate::error::Location;
+use crate::text::string::is_canonical_unquoted_key;
 use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::scan::{scan_lines, ScanLine, ScanResult};
@@ -17,6 +18,9 @@ use super::{
 
 /// Up to this many distinct keys, comparing is cheaper than building a hash index.
 const LINEAR_KEYS: usize = 8;
+
+/// An id that no key has.
+const NO_KEY: usize = usize::MAX;
 
 pub fn parse_into<'a>(arena: &mut ArenaView<'a>, options: &DecodeOptions) -> Result<usize> {
     let mut parser = ArenaParser::new(arena, options, false);
@@ -37,7 +41,7 @@ struct ArenaParser<'a, 'b> {
     strict: bool,
     /// Ids by key, once there are more than `LINEAR_KEYS`.
     key_lookup: HashMap<SmolStr, usize>,
-    /// The key that last followed each key, and the last key seen.
+    /// The key that last followed each key, or `NO_KEY`, and the last key seen.
     next_keys: Vec<usize>,
     last_key: usize,
     null_node: Option<usize>,
@@ -680,6 +684,11 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             return Ok((self.push_array(&[]), idx));
         }
 
+        if let Some(field) = self.parse_expected_field(item_content) {
+            return self
+                .parse_object_item_from_line(field, item_content, scan, idx, item_level)
+                .map_err(|err| self.attach_location_for_slice(scan, item_content, err));
+        }
         let content = self
             .parse_line(item_content)
             .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
@@ -718,6 +727,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
 
         if let LineContent::Field(key, value) = content {
+            let key = self
+                .parse_object_key_id(key)
+                .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
             return self
                 .parse_object_item_from_line((key, value), item_content, scan, idx, item_level)
                 .map_err(|err| self.attach_location_for_slice(scan, item_content, err));
@@ -731,7 +743,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
 
     fn parse_object_item_from_line(
         &mut self,
-        first_field: (&'a str, &'a str),
+        first_field: (usize, &'a str),
         first_content: &'a str,
         scan: &ScanResult,
         idx: usize,
@@ -750,15 +762,12 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     #[inline(always)]
     fn parse_field(
         &mut self,
-        (key, value): (&'a str, &'a str),
+        (key_id, value): (usize, &'a str),
         content: &'a str,
         scan: &ScanResult,
         idx: usize,
         level: usize,
     ) -> Result<(usize, usize, usize)> {
-        let key_id = self
-            .parse_object_key_id(key)
-            .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
         let value = trim_ascii(value);
         if value.is_empty() {
             let (nested, next_idx) = self
@@ -826,10 +835,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
 
-            let parsed = self
-                .parse_line(content)
-                .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
-            match parsed {
+            let parsed = match self.parse_expected_field(content) {
+                Some((key, value)) => LineContent::Known(key, value),
+                None => self
+                    .parse_line(content)
+                    .map_err(|err| self.attach_location_for_slice(scan, content, err))?,
+            };
+            let field = match parsed {
                 LineContent::Header(header) => {
                     let key = header.key.as_ref().ok_or_else(|| {
                         self.attach_location_for_slice(
@@ -851,19 +863,14 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                         self.strict,
                     )?;
                     idx = parsed.next_idx;
+                    continue;
                 }
+                LineContent::Known(key, value) => (key, value),
                 LineContent::Field(key, value) => {
-                    let (key_id, value_id, next_idx) =
-                        self.parse_field((key, value), content, scan, idx + 1, base_level)?;
-                    insert_pair(
-                        &mut self.open_pairs,
-                        start,
-                        &mut index,
-                        key_id,
-                        value_id,
-                        self.strict,
-                    )?;
-                    idx = next_idx;
+                    let key = self
+                        .parse_object_key_id(key)
+                        .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
+                    (key, value)
                 }
                 LineContent::Other => {
                     return Err(self.attach_location_for_slice(
@@ -872,7 +879,18 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                         Error::decode("object field missing ':'"),
                     ));
                 }
-            }
+            };
+            let (key_id, value_id, next_idx) =
+                self.parse_field(field, content, scan, idx + 1, base_level)?;
+            insert_pair(
+                &mut self.open_pairs,
+                start,
+                &mut index,
+                key_id,
+                value_id,
+                self.strict,
+            )?;
+            idx = next_idx;
         }
         let node = self.push_node(NodeKind::Object, NodeData::None);
         self.arena.nodes[node].first_child = self.arena.pairs.len();
@@ -1343,7 +1361,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     fn find_key(&mut self, key: &str) -> Option<usize> {
         let keys = &self.arena.keys;
         let guess = *self.next_keys.get(self.last_key)?;
-        if keys[guess] == key {
+        if keys.get(guess).is_some_and(|guess| guess == key) {
             self.last_key = guess;
             return Some(guess);
         }
@@ -1357,6 +1375,19 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Some(id)
     }
 
+    /// Recognizes a field whose key followed the previous key last time.
+    fn parse_expected_field(&mut self, line: &'a str) -> Option<(usize, &'a str)> {
+        let guess = *self.next_keys.get(self.last_key)?;
+        let key = self.arena.keys.get(guess)?.as_str();
+        let value = line.strip_prefix(key)?.strip_prefix(':')?;
+        // Other keys may hold quotes, brackets or colons, which mean something in a line.
+        if !is_canonical_unquoted_key(key) {
+            return None;
+        }
+        self.last_key = guess;
+        Some((guess, value))
+    }
+
     fn insert_new_key(&mut self, key: SmolStr) -> usize {
         let id = self.arena.keys.len();
         self.arena.keys.push(key);
@@ -1366,11 +1397,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         } else if id > LINEAR_KEYS {
             self.key_lookup.insert(self.arena.keys[id].clone(), id);
         }
-        // The first key follows itself until another one does.
         if let Some(next) = self.next_keys.get_mut(self.last_key) {
             *next = id;
         }
-        self.next_keys.push(0);
+        self.next_keys.push(NO_KEY);
         self.last_key = id;
         id
     }
@@ -1456,6 +1486,8 @@ struct HeaderLine<'a> {
 enum LineContent<'a> {
     Header(HeaderLine<'a>),
     Field(&'a str, &'a str),
+    /// A field whose key is already interned.
+    Known(usize, &'a str),
     Other,
 }
 
