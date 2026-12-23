@@ -6,8 +6,9 @@
 //! allocating per key and per string.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Write as _};
+use std::fmt::{self, Display, Write as _};
 
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Impossible, Serialize, SerializeMap as _, Serializer as _};
 use serde_json::{Error, Number, Value};
 
@@ -66,13 +67,30 @@ pub(super) struct Document {
     /// A finished node that the next value probably resembles: the previous element,
     /// or the same field of the previous row.
     twin: Option<usize>,
+    /// Parsing stopped at a key that means something to `serde_json::Value` alone.
+    has_private_key: bool,
 }
+
+/// Prefix of the names that `serde_json` gives to numbers (with `arbitrary_precision`)
+/// and raw values. Only its own types know whether they are special in this build.
+const PRIVATE_NAME: &str = "$serde_json::private::";
 
 impl Document {
     pub(super) fn from_serialize<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
         let mut document = Self::default();
         value.serialize(&mut document)?;
         Ok(document)
+    }
+
+    pub(super) fn from_json(input: &str) -> Result<Self> {
+        let mut document = Self::default();
+        let mut json = serde_json::Deserializer::from_str(input);
+        match document.deserialize(&mut json).and_then(|()| json.end()) {
+            Err(_) if document.has_private_key => {
+                serde_json::from_str(input).map(|value| Self::from_value(&value))
+            }
+            result => result.map(|()| document),
+        }
     }
 
     pub(super) fn from_value(value: &Value) -> Self {
@@ -123,6 +141,14 @@ impl Document {
         } else if let Some(value) = number.as_u64() {
             Node::Uint(value)
         } else if let Some(value) = number.as_f64() {
+            Node::Float(value)
+        } else {
+            Node::Null
+        });
+    }
+
+    fn push_f64(&mut self, value: f64) {
+        self.nodes.push(if value.is_finite() {
             Node::Float(value)
         } else {
             Node::Null
@@ -363,9 +389,7 @@ type JsonStruct = <serde_json::value::Serializer as ser::Serializer>::SerializeS
 
 pub(super) enum Fields<'a> {
     Entries(Entries<'a>),
-    /// `serde_json` passes `RawValue` and, with `arbitrary_precision`, `Number` as
-    /// structs with a private name. Only its own serializer knows whether they are
-    /// special in this build.
+    /// A struct with a `PRIVATE_NAME`.
     Private(&'a mut Document, JsonStruct),
 }
 
@@ -435,11 +459,7 @@ impl<'a> ser::Serializer for &'a mut Document {
     }
 
     fn serialize_f64(self, value: f64) -> Result<()> {
-        self.nodes.push(if value.is_finite() {
-            Node::Float(value)
-        } else {
-            Node::Null
-        });
+        self.push_f64(value);
         Ok(())
     }
 
@@ -558,7 +578,7 @@ impl<'a> ser::Serializer for &'a mut Document {
     }
 
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Fields<'a>> {
-        if name.starts_with("$serde_json::private::") {
+        if name.starts_with(PRIVATE_NAME) {
             let fields = serde_json::value::Serializer.serialize_struct(name, len)?;
             return Ok(Fields::Private(self, fields));
         }
@@ -864,5 +884,117 @@ impl ser::Serializer for KeySerializer<'_> {
 
     fn collect_str<T: Display + ?Sized>(self, key: &T) -> Result<()> {
         self.serialize_str(&key.to_string())
+    }
+}
+
+/// Collects any self-describing value, such as JSON text.
+impl<'de> DeserializeSeed<'de> for &mut Document {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Document {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        self.nodes.push(Node::Null);
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<(), E> {
+        self.nodes.push(Node::Bool(value));
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<(), E> {
+        self.nodes.push(Node::Int(value));
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<(), E> {
+        self.nodes.push(Node::Uint(value));
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> std::result::Result<(), E> {
+        self.push_f64(value);
+        Ok(())
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<(), E> {
+        self.push_str(value);
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+        let mut open = self.open_array();
+        loop {
+            self.start_item(&open);
+            if items.next_element_seed(&mut *self)?.is_none() {
+                break;
+            }
+            self.finish_item(&mut open);
+        }
+        self.close_array(open);
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> std::result::Result<(), A::Error> {
+        let mut open = self.open_object();
+        while entries
+            .next_key_seed(KeySeed {
+                document: self,
+                open: &mut open,
+            })?
+            .is_some()
+        {
+            entries.next_value_seed(&mut *self)?;
+            self.finish_entry(&mut open);
+        }
+        self.close_object(open);
+        Ok(())
+    }
+}
+
+struct KeySeed<'a> {
+    document: &'a mut Document,
+    open: &'a mut OpenObject,
+}
+
+impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for KeySeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E: de::Error>(self, key: &str) -> std::result::Result<(), E> {
+        if self.open.len == 0 && key.starts_with(PRIVATE_NAME) {
+            self.document.has_private_key = true;
+            return Err(E::custom("private key"));
+        }
+        self.document.push_key(self.open, key);
+        Ok(())
     }
 }

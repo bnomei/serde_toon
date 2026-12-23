@@ -41,9 +41,9 @@ pub fn to_string_into<T: Serialize>(
 
 pub fn to_string_from_json_str(input: &str, options: &EncodeOptions) -> Result<String> {
     validate_options(options)?;
-    let value: Value = serde_json::from_str(input)
+    let document = Document::from_json(input)
         .map_err(|err| Error::serialize_with_source(format!("invalid json: {err}"), err))?;
-    value_to_string(&value, options)
+    encode_document(&document, options, Vec::new()).map(bytes_to_string)
 }
 
 pub(crate) fn value_to_string(value: &Value, options: &EncodeOptions) -> Result<String> {
