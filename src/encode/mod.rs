@@ -12,6 +12,9 @@ use crate::decode::as_value;
 use crate::text::string::escape_string_into_bytes;
 use crate::{EncodeOptions, Error, Indent, Result};
 
+/// Up to this many columns, comparing a key with all names is cheaper than hashing it.
+const LINEAR_COLUMNS: usize = 16;
+
 /// `to_writer` collects this many bytes before it calls the writer.
 const WRITE_CHUNK: usize = 8 * 1024;
 /// Output that should fit in this many bytes is collected in `SCRATCH` and then copied.
@@ -545,6 +548,10 @@ impl<'d, S: Sink> Encoder<'d, S> {
                     || self.document.key(key) == self.document.key(names[index])
                 {
                     index
+                } else if columns <= LINEAR_COLUMNS {
+                    let text = self.document.key(key);
+                    let same = |&name: &usize| self.document.key(name) == text;
+                    names.iter().position(same)?
                 } else {
                     *positions
                         .get_or_insert_with(|| {
