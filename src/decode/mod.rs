@@ -738,47 +738,43 @@ impl Decoder {
         }))
     }
 
-    fn parse_fields(&self, input: &str, delimiter: char) -> Result<Fields> {
+    fn parse_fields(&self, input: &str, delimiter: char) -> Result<Box<Fields>> {
         let tokens = split_top_level(input, delimiter)?;
-        let mut fields = Fields {
+        let mut fields = Box::new(Fields {
             row: Map::with_capacity(tokens.len()),
             entries: Vec::with_capacity(tokens.len()),
             leaves: 0,
-        };
+        });
         for token in tokens {
-            let token = trim_ascii(token);
-            if token.is_empty() {
-                return Err(Error::decode("empty field name"));
-            }
-            let (name, children) = if let Some(start) = first_unquoted(token, b'{') {
-                let end = matching_brace(&token[start..])
-                    .ok_or_else(|| Error::decode("unterminated field list"))?;
-                if start + end + 1 != token.len() {
-                    return Err(Error::decode("invalid field name"));
-                }
-                let inner = &token[start + 1..start + end];
-                if inner.is_empty() {
-                    return Err(Error::decode("empty field name"));
-                }
-                (
-                    trim_ascii(&token[..start]),
-                    Some(self.parse_fields(inner, delimiter)?),
-                )
-            } else {
-                (token, None)
+            let (name, nested) = split_field(token)?;
+            let children = match nested {
+                Some(nested) => Some(self.parse_fields(nested, delimiter)?),
+                None => None,
             };
-            let name = self.parse_key_token(name)?;
-            let key = SmolStr::new(&name);
-            if fields.row.insert(name, Value::Null).is_some() && self.strict {
-                return Err(Error::decode("duplicate field name"));
-            }
-            fields.leaves += children.as_ref().map_or(1, |children| children.leaves);
-            fields.entries.push(FieldEntry { key, children });
+            self.add_field(&mut fields, name, children)?;
         }
         if fields.entries.is_empty() {
             return Err(Error::decode("empty field name"));
         }
         Ok(fields)
+    }
+
+    /// Not inlined, because field lists nest and every level would keep the stack for this.
+    #[inline(never)]
+    fn add_field(
+        &self,
+        fields: &mut Fields,
+        name: &str,
+        children: Option<Box<Fields>>,
+    ) -> Result<()> {
+        let name = self.parse_key_token(name)?;
+        let key = SmolStr::new(&name);
+        if fields.row.insert(name, Value::Null).is_some() && self.strict {
+            return Err(Error::decode("duplicate field name"));
+        }
+        fields.leaves += children.as_ref().map_or(1, |children| children.leaves);
+        fields.entries.push(FieldEntry { key, children });
+        Ok(())
     }
 
     fn build_line_parts(&self, line: &str) -> Result<Option<(usize, usize, usize)>> {
@@ -932,7 +928,7 @@ struct HeaderLine<'a> {
     len: usize,
     delimiter: char,
     keyed: bool,
-    fields: Option<Fields>,
+    fields: Option<Box<Fields>>,
     inline: Option<&'a str>,
 }
 
@@ -942,7 +938,8 @@ enum LineContent<'a> {
     Other,
 }
 
-/// The columns of a table.
+/// The columns of a table. Boxed where it is stored: most headers and fields have none, and
+/// they are kept on the stack at every level.
 struct Fields {
     /// A row without values. Rows are copies of it, so the names are hashed once.
     row: Map<String, Value>,
@@ -953,7 +950,7 @@ struct Fields {
 
 struct FieldEntry {
     key: SmolStr,
-    children: Option<Fields>,
+    children: Option<Box<Fields>>,
 }
 
 struct ParsedArray {
@@ -1298,10 +1295,10 @@ impl Decoder {
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            let parsed_line = self.parse_line(content).map_err(|err| {
+            let mut parsed_line = self.parse_line(content).map_err(|err| {
                 self.attach_location_for_slice(&line.line, line.idx, content, err)
             })?;
-            if let LineContent::Header(mut header) = parsed_line {
+            if let LineContent::Header(header) = &mut parsed_line {
                 let key = header.key.take().ok_or_else(|| {
                     self.attach_location_for_slice(
                         &line.line,
@@ -1311,7 +1308,7 @@ impl Decoder {
                     )
                 })?;
                 let parsed = self
-                    .parse_array_from_header_stream(&header, stream, base_level)
+                    .parse_array_from_header_stream(header, stream, base_level)
                     .map_err(|err| {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
@@ -1319,7 +1316,6 @@ impl Decoder {
                     .map_err(|err| {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
-                drop(header);
                 stream.recycle(line);
                 continue;
             }
@@ -1467,6 +1463,8 @@ impl Decoder {
         Ok(())
     }
 
+    /// Not inlined, because arrays nest and every level would keep the stack for the cells.
+    #[inline(never)]
     fn parse_keyed_block_stream<R: BufRead>(
         &self,
         stream: &mut LineStream<R>,
@@ -1726,10 +1724,10 @@ impl Decoder {
             return Ok(Value::Array(Vec::new()));
         }
 
-        let parsed_line = self.parse_line(item_content).map_err(|err| {
+        let mut parsed_line = self.parse_line(item_content).map_err(|err| {
             self.attach_location_for_slice(line_meta, line_idx, item_content, err)
         })?;
-        if let LineContent::Header(mut header) = parsed_line {
+        if let LineContent::Header(header) = &mut parsed_line {
             let Some(key) = header.key.take() else {
                 if header.fields.is_some() {
                     return Err(self.attach_location_for_slice(
@@ -1740,7 +1738,7 @@ impl Decoder {
                     ));
                 }
                 let parsed = self
-                    .parse_array_from_header_stream(&header, stream, item_level)
+                    .parse_array_from_header_stream(header, stream, item_level)
                     .map_err(|err| {
                         self.attach_location_for_slice(line_meta, line_idx, item_content, err)
                     })?;
@@ -1748,7 +1746,7 @@ impl Decoder {
             };
             let array_base_level = item_level + 1;
             let parsed = self
-                .parse_array_from_header_stream(&header, stream, array_base_level)
+                .parse_array_from_header_stream(header, stream, array_base_level)
                 .map_err(|err| {
                     self.attach_location_for_slice(line_meta, line_idx, item_content, err)
                 })?;
@@ -1982,15 +1980,37 @@ fn matching_brace(input: &str) -> Option<usize> {
     None
 }
 
-fn split_top_level(input: &str, delimiter: char) -> Result<TokenBuf<'_>> {
+/// Splits a field into its name and the list of its nested fields.
+fn split_field(field: &str) -> Result<(&str, Option<&str>)> {
+    let field = trim_ascii(field);
+    if field.is_empty() {
+        return Err(Error::decode("empty field name"));
+    }
+    let Some(start) = first_unquoted(field, b'{') else {
+        return Ok((field, None));
+    };
+    let end =
+        matching_brace(&field[start..]).ok_or_else(|| Error::decode("unterminated field list"))?;
+    if start + end + 1 != field.len() {
+        return Err(Error::decode("invalid field name"));
+    }
+    let nested = &field[start + 1..start + end];
+    if nested.is_empty() {
+        return Err(Error::decode("empty field name"));
+    }
+    Ok((trim_ascii(&field[..start]), Some(nested)))
+}
+
+/// Field lists nest, so what this returns must stay small on the stack.
+fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
     if memchr3(b'"', b'{', b'}', input.as_bytes()).is_none() {
-        let mut result = TokenBuf::with_capacity(input.matches(delimiter).count() + 1);
+        let mut result = Vec::with_capacity(input.matches(delimiter).count() + 1);
         result.extend(input.split(delimiter));
         return Ok(result);
     }
     // Do not make room for every delimiter: those of nested fields belong to deeper calls,
     // and each level would count them again.
-    let mut result = TokenBuf::new();
+    let mut result = Vec::new();
     let mut start = 0;
     let mut depth = 0usize;
     let mut quoted = false;

@@ -1,4 +1,4 @@
-//! A short document must not make the decoder ask for far more memory than it needs.
+//! A short document must not make the decoder ask for far more memory or stack than it needs.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -97,4 +97,13 @@ fn a_large_object_does_not_set_the_room_of_every_nested_one() {
         })
     });
     assert!(peak < 8_000_000, "{peak} bytes");
+}
+
+#[test]
+fn nested_fields_need_little_stack() {
+    let input = format!("a[0]{}{}:\nb: 1", "{f".repeat(600), "}".repeat(600));
+    on_stack(2 << 20, move || {
+        serde_toon::validate_str(&input).unwrap();
+        serde_toon::from_reader_streaming::<Value, _>(input.as_bytes()).unwrap();
+    });
 }

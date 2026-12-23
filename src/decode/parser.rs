@@ -16,8 +16,8 @@ use super::pool::with_lists;
 use super::scan::{scan_lines, ScanLine, ScanResult};
 use super::{
     first_unquoted, has_control_character, matching_brace, number_syntax, skip_quoted,
-    split_delimited, split_key_value, split_row, split_top_level, trim_ascii, NumberSyntax,
-    Structure, TokenBuf,
+    split_delimited, split_field, split_key_value, split_row, split_top_level, trim_ascii,
+    NumberSyntax, Structure, TokenBuf,
 };
 
 /// Up to this many distinct keys, comparing them is cheaper than building any index.
@@ -1378,27 +1378,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let mut result: Vec<FieldEntry> = Vec::with_capacity(tokens.len());
         let mut names = HashMap::<SmolStr, ()>::new();
         for token in tokens {
-            let token = trim_ascii(token);
-            if token.is_empty() {
-                return Err(Error::decode("empty field name"));
-            }
-            let brace = first_unquoted(token, b'{');
-            let (name, children) = if let Some(start) = brace {
-                let end = matching_brace(&token[start..])
-                    .ok_or_else(|| Error::decode("unterminated field list"))?;
-                if start + end + 1 != token.len() {
-                    return Err(Error::decode("invalid field name"));
-                }
-                let inner = &token[start + 1..start + end];
-                if inner.is_empty() {
-                    return Err(Error::decode("empty field name"));
-                }
-                (
-                    trim_ascii(&token[..start]),
-                    self.parse_field_entries(inner, delimiter)?,
-                )
-            } else {
-                (token, Vec::new())
+            let (name, nested) = split_field(token)?;
+            let children = match nested {
+                Some(nested) => self.parse_field_entries(nested, delimiter)?,
+                None => Vec::new(),
             };
             let key = self.parse_key_token(name)?;
             if self.strict {
