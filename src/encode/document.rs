@@ -1050,6 +1050,14 @@ macro_rules! convert_keys {
     };
 }
 
+macro_rules! integer_keys {
+    ($($method:ident: $type:ty),*) => {
+        $(fn $method(self, key: $type) -> Result<()> {
+            self.serialize_str(itoa::Buffer::new().format(key))
+        })*
+    };
+}
+
 impl ser::Serializer for KeySerializer<'_> {
     type Ok = ();
     type Error = Error;
@@ -1062,12 +1070,13 @@ impl ser::Serializer for KeySerializer<'_> {
     type SerializeStructVariant = Impossible<(), Error>;
 
     convert_keys! {
-        serialize_bool: bool, serialize_char: char,
+        serialize_bool: bool, serialize_char: char, serialize_f32: f32, serialize_f64: f64
+    }
+    integer_keys! {
         serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_i64: i64,
         serialize_i128: i128,
         serialize_u8: u8, serialize_u16: u16, serialize_u32: u32, serialize_u64: u64,
-        serialize_u128: u128,
-        serialize_f32: f32, serialize_f64: f64
+        serialize_u128: u128
     }
 
     fn serialize_str(self, key: &str) -> Result<()> {
