@@ -3,7 +3,6 @@ mod pool;
 mod scan;
 mod serde;
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 
@@ -235,7 +234,7 @@ impl Decoder {
     fn decode_single_line(
         &mut self,
         line: &str,
-        line_meta: &Line<'_>,
+        line_meta: &Line,
         line_idx: usize,
     ) -> Result<Value> {
         if let Some(array) = self
@@ -724,31 +723,6 @@ impl Decoder {
         Ok(fields)
     }
 
-    fn build_line_owned(&self, line: &str, raw_start: usize) -> Result<Line<'static>> {
-        let Some((indent_columns, indent_chars, level)) = self.build_line_parts(line)? else {
-            return Ok(Line {
-                raw_start,
-                content_start: raw_start,
-                indent: 0,
-                level: 0,
-                content: Cow::Borrowed(""),
-                is_blank: true,
-                is_comment: false,
-            });
-        };
-        let content_start = raw_start + indent_chars;
-        let content = Cow::Owned(line[indent_chars..].to_string());
-        Ok(Line {
-            raw_start,
-            content_start,
-            indent: indent_columns,
-            level,
-            content,
-            is_blank: false,
-            is_comment: false,
-        })
-    }
-
     fn build_line_parts(&self, line: &str) -> Result<Option<(usize, usize, usize)>> {
         let spaces = line.bytes().take_while(|&byte| byte == b' ').count();
         let possible_tsv = spaces > 0
@@ -786,15 +760,11 @@ impl Decoder {
         Ok(Some((indent_columns, indent_chars, level)))
     }
 
-    fn location_for_slice(
-        &self,
-        line: &Line<'_>,
-        line_idx: usize,
-        slice: &str,
-    ) -> Option<Location> {
-        let base = line.content.as_ptr() as usize;
+    fn location_for_slice(&self, line: &Line, line_idx: usize, slice: &str) -> Option<Location> {
+        let content = line.content();
+        let base = content.as_ptr() as usize;
         let slice_ptr = slice.as_ptr() as usize;
-        if slice_ptr < base || slice_ptr > base + line.content.len() {
+        if slice_ptr < base || slice_ptr > base + content.len() {
             return None;
         }
         let offset = line.content_start + (slice_ptr - base);
@@ -808,7 +778,7 @@ impl Decoder {
 
     fn attach_location_for_slice(
         &self,
-        line: &Line<'_>,
+        line: &Line,
         line_idx: usize,
         slice: &str,
         err: Error,
@@ -970,7 +940,7 @@ impl Decoder {
         &self,
         fields: &Fields,
         tokens: &TokenBuf<'_>,
-        line: &Line<'_>,
+        line: &Line,
         line_idx: usize,
     ) -> Result<Value> {
         let mut cells = tokens.iter().map(|token| {
@@ -1054,24 +1024,38 @@ struct ParsedArray {
     value: Value,
 }
 
-#[derive(Clone)]
-struct Line<'a> {
+struct Line {
     raw_start: usize,
     content_start: usize,
     indent: usize,
     level: usize,
-    content: Cow<'a, str>,
+    /// The line as it was read, up to its last character that is not a space.
+    text: String,
+    /// Where the content starts in `text`.
+    start: usize,
     is_blank: bool,
     is_comment: bool,
 }
 
+impl Line {
+    fn content(&self) -> &str {
+        &self.text[self.start..]
+    }
+
+    fn skip(&mut self, bytes: usize) {
+        self.start += bytes;
+        self.content_start += bytes;
+    }
+}
+
 struct StreamLine {
     idx: usize,
-    line: Line<'static>,
+    line: Line,
 }
 
 struct LineStream<R: BufRead> {
     reader: R,
+    /// The next line is read into this. Finished lines give their text back.
     buffer: String,
     pending: VecDeque<StreamLine>,
     line_idx: usize,
@@ -1093,56 +1077,78 @@ impl<R: BufRead> LineStream<R> {
         self.pending.push_front(line);
     }
 
+    fn recycle(&mut self, line: StreamLine) {
+        self.buffer = line.line.text;
+    }
+
     fn next_line(&mut self, decoder: &Decoder) -> Result<Option<StreamLine>> {
         if let Some(line) = self.pending.pop_front() {
             return Ok(Some(line));
         }
-        self.buffer.clear();
+        let mut text = std::mem::take(&mut self.buffer);
+        text.clear();
         let read = self
             .reader
-            .read_line(&mut self.buffer)
+            .read_line(&mut text)
             .map_err(|err| Error::decode_with_source(format!("read failed: {err}"), err))?;
         if read == 0 {
             return Ok(None);
         }
-        let raw_len = self.buffer.len();
-        let mut line = self.buffer.as_str();
-        if line.ends_with('\n') {
-            line = &line[..line.len().saturating_sub(1)];
-            if line.ends_with('\r') {
-                line = &line[..line.len().saturating_sub(1)];
-            }
-        } else if line.ends_with('\r') {
-            line = &line[..line.len().saturating_sub(1)];
+        let raw_len = text.len();
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        if text.ends_with('\r') {
+            text.pop();
         }
         let raw_start = self.offset;
-        let line_idx = self.line_idx;
+        let idx = self.line_idx;
         self.offset += raw_len;
         self.line_idx += 1;
-        if line_idx == 0 {
-            line = line.strip_prefix('\u{feff}').unwrap_or(line);
-        }
-        let line = line.trim_end_matches(' ');
+        let bom = match text.strip_prefix('\u{feff}') {
+            Some(rest) if idx == 0 => text.len() - rest.len(),
+            _ => 0,
+        };
+        text.truncate(text.trim_end_matches(' ').len());
+        let line = &text[bom..];
         let is_comment = line.trim_start_matches(' ').starts_with('#');
-        let line_to_build = if is_comment { "" } else { line };
-        let mut built = decoder
-            .build_line_owned(line_to_build, raw_start)
-            .map_err(|err| {
+        let parts = if is_comment {
+            None
+        } else {
+            decoder.build_line_parts(line).map_err(|err| {
                 err.with_location(Location {
                     offset: raw_start,
-                    line: line_idx + 1,
+                    line: idx + 1,
                     column: 1,
                 })
-            })?;
-        if is_comment {
-            built.is_blank = true;
-            built.is_comment = true;
-            built.content = Cow::Borrowed("");
-        }
-        Ok(Some(StreamLine {
-            idx: line_idx,
-            line: built,
-        }))
+            })?
+        };
+        let line = match parts {
+            Some((indent, indent_chars, level)) => Line {
+                raw_start,
+                content_start: raw_start + indent_chars,
+                indent,
+                level,
+                text,
+                start: bom + indent_chars,
+                is_blank: false,
+                is_comment: false,
+            },
+            None => {
+                self.buffer = text;
+                Line {
+                    raw_start,
+                    content_start: raw_start,
+                    indent: 0,
+                    level: 0,
+                    text: String::new(),
+                    start: 0,
+                    is_blank: true,
+                    is_comment,
+                }
+            }
+        };
+        Ok(Some(StreamLine { idx, line }))
     }
 
     fn next_non_blank(&mut self, decoder: &Decoder) -> Result<Option<StreamLine>> {
@@ -1181,7 +1187,7 @@ impl Decoder {
         let Some(first) = first_non_blank else {
             return Ok(Value::Object(Map::new()));
         };
-        let first_content = trim_ascii(&first.line.content);
+        let first_content = trim_ascii(first.line.content());
         if first_content.starts_with('\t') {
             return Err(Error::decode("tabs not allowed in indentation"));
         }
@@ -1267,7 +1273,7 @@ impl Decoder {
         Ok(Value::Object(map))
     }
 
-    fn attach_location_for_line_meta(&self, line_idx: usize, line: &Line<'_>, err: Error) -> Error {
+    fn attach_location_for_line_meta(&self, line_idx: usize, line: &Line, err: Error) -> Error {
         if err.location.is_some() {
             return err;
         }
@@ -1321,7 +1327,7 @@ impl Decoder {
                     Error::decode("unexpected indentation"),
                 ));
             }
-            let content = trim_ascii(&line.line.content);
+            let content = trim_ascii(line.line.content());
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
@@ -1349,6 +1355,8 @@ impl Decoder {
                     .map_err(|err| {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
+                drop(header);
+                stream.recycle(line);
                 continue;
             }
 
@@ -1377,6 +1385,7 @@ impl Decoder {
                         self.attach_location_for_slice(&line.line, line.idx, content, err)
                     })?;
                 }
+                stream.recycle(line);
                 continue;
             }
 
@@ -1524,7 +1533,7 @@ impl Decoder {
                     Error::decode("unexpected indentation"),
                 ));
             }
-            let content = trim_ascii(&line.line.content);
+            let content = trim_ascii(line.line.content());
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
@@ -1557,6 +1566,8 @@ impl Decoder {
             let value = self.decode_row(fields, &tokens, &line.line, line.idx)?;
             self.insert_key_value(&mut map, key, value)?;
             entries += 1;
+            drop(tokens);
+            stream.recycle(line);
         }
         if self.strict && entries != expected_len {
             return Err(Error::decode("array length mismatch"));
@@ -1629,7 +1640,7 @@ impl Decoder {
                     Error::decode("unexpected indentation"),
                 ));
             }
-            let row_content = trim_ascii(&line.line.content);
+            let row_content = trim_ascii(line.line.content());
             if delimiter != '\t' && row_content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
@@ -1640,10 +1651,8 @@ impl Decoder {
                     self.attach_location_for_slice(&line.line, line.idx, row_content, err)
                 })?
             {
-                stream.push_back(StreamLine {
-                    idx: line.idx,
-                    line: line.line.clone(),
-                });
+                drop(tokens);
+                stream.push_back(line);
                 return Ok(rows);
             }
             if tokens.len() != fields.leaves && self.strict {
@@ -1655,6 +1664,8 @@ impl Decoder {
                 ));
             }
             rows.push(self.decode_row(fields, &tokens, &line.line, line.idx)?);
+            drop(tokens);
+            stream.recycle(line);
         }
         Ok(rows)
     }
@@ -1666,7 +1677,7 @@ impl Decoder {
         _expected_len: usize,
     ) -> Result<Vec<Value>> {
         let mut items = Vec::new();
-        while let Some(line) = stream.next_line(self)? {
+        while let Some(mut line) = stream.next_line(self)? {
             if line.line.is_comment {
                 continue;
             }
@@ -1706,7 +1717,7 @@ impl Decoder {
                     Error::decode("unexpected indentation"),
                 ));
             }
-            let content = trim_ascii(&line.line.content);
+            let content = trim_ascii(line.line.content());
             if content != "-" && !content.starts_with("- ") {
                 return Err(self.attach_location_for_slice(
                     &line.line,
@@ -1715,29 +1726,22 @@ impl Decoder {
                     Error::decode("expected list item"),
                 ));
             }
-            let item_content = if content == "-" {
-                ""
-            } else {
-                trim_ascii(&content[2..])
-            };
-            let item = self
-                .parse_list_item_stream(item_content, stream, item_level, &line.line, line.idx)
-                .map_err(|err| {
-                    self.attach_location_for_slice(&line.line, line.idx, item_content, err)
-                })?;
-            items.push(item);
+            let item_content = content.strip_prefix("- ").map_or("", trim_ascii);
+            let marker = content.len() - item_content.len();
+            line.line.skip(marker);
+            items.push(self.parse_list_item_stream(line, stream, item_level)?);
         }
         Ok(items)
     }
 
     fn parse_list_item_stream<R: BufRead>(
         &mut self,
-        item_content: &str,
+        mut line: StreamLine,
         stream: &mut LineStream<R>,
         item_level: usize,
-        line_meta: &Line<'_>,
-        line_idx: usize,
     ) -> Result<Value> {
+        let (line_meta, line_idx) = (&line.line, line.idx);
+        let item_content = trim_ascii(line_meta.content());
         if item_content.is_empty() {
             return Ok(Value::Object(Map::new()));
         }
@@ -1794,57 +1798,26 @@ impl Decoder {
             .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, item_content, err))?
             .is_some()
         {
+            let location = self.location_for_slice(line_meta, line_idx, item_content);
+            // The rest of the line is the first field of an object one level deeper.
+            line.line.raw_start = line.line.content_start;
+            line.line.level = item_level + 1;
+            line.line.indent = line.line.level * self.indent_size;
+            stream.push_back(line);
             return self
-                .parse_object_item_from_line_stream(
-                    item_content,
-                    stream,
-                    item_level,
-                    line_meta,
-                    line_idx,
-                )
-                .map_err(|err| {
-                    self.attach_location_for_slice(line_meta, line_idx, item_content, err)
+                .parse_object_block_stream(stream, item_level + 1, true)
+                .map(Value::Object)
+                .map_err(|err| match location {
+                    Some(location) if err.location.is_none() => err.with_location(location),
+                    _ => err,
                 });
         }
 
         let value = self.parse_value_token(item_content).map_err(|err| {
             self.attach_location_for_slice(line_meta, line_idx, item_content, err)
         })?;
+        stream.recycle(line);
         Ok(value)
-    }
-
-    fn parse_object_item_from_line_stream<R: BufRead>(
-        &mut self,
-        item_content: &str,
-        stream: &mut LineStream<R>,
-        item_level: usize,
-        line_meta: &Line<'_>,
-        line_idx: usize,
-    ) -> Result<Value> {
-        let base_level = item_level + 1;
-        let base_ptr = line_meta.content.as_ptr() as usize;
-        let slice_ptr = item_content.as_ptr() as usize;
-        let item_offset =
-            if slice_ptr >= base_ptr && slice_ptr <= base_ptr + line_meta.content.len() {
-                line_meta.content_start + (slice_ptr - base_ptr)
-            } else {
-                line_meta.raw_start
-            };
-        let synthetic = Line {
-            raw_start: item_offset,
-            content_start: item_offset,
-            indent: base_level * self.indent_size,
-            level: base_level,
-            content: Cow::Owned(item_content.to_string()),
-            is_blank: false,
-            is_comment: false,
-        };
-        stream.push_back(StreamLine {
-            idx: line_idx,
-            line: synthetic,
-        });
-        let map = self.parse_object_block_stream(stream, base_level, true)?;
-        Ok(Value::Object(map))
     }
 }
 
