@@ -1,5 +1,6 @@
 use std::fmt;
 
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::arena::{ArenaView, NodeData, NodeKind};
@@ -380,6 +381,34 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
         visitor.visit_newtype_struct(self)
     }
 
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        let node = self.node();
+        match node.kind {
+            NodeKind::String => {
+                let variant = self
+                    .arena
+                    .node_text(node)
+                    .ok_or_else(|| Self::Error::custom("invalid string span"))?;
+                visitor.visit_enum(variant.into_deserializer())
+            }
+            // The key is the variant and the value its content.
+            NodeKind::Object if node.child_len == 1 => {
+                let entry = ObjectAccess::new(self.arena, node.first_child, node.child_len);
+                visitor.visit_enum(MapAccessDeserializer::new(entry))
+            }
+            // The visitor takes no such value and says what it expected.
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
@@ -388,7 +417,7 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
     }
 
     serde::forward_to_deserialize_any! {
-        char enum identifier
+        char identifier
     }
 }
 

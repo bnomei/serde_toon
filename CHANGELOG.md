@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `from_str`, `from_slice`, `from_reader` and `from_str_parallel` decode derived enums. They rejected every externally tagged variant, while `from_reader_streaming` accepted them.
+
 ## [0.3.0] - 2026-12-11
 
 - Reduce allocations when decoding typed tables and nested values. The streaming decoder no longer stores every blank or comment line between root fields.

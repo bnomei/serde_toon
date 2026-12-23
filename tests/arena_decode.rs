@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use serde_toon::{decode_to_value_with_options, DecodeOptions};
 
@@ -173,6 +173,63 @@ fn every_entry_point_keeps_its_own_negative_zero() {
     assert_eq!(plain.to_string(), "0.0");
     let canonical = decode_to_value_with_options("-0", &options).unwrap();
     assert_eq!(canonical.to_string(), "0");
+}
+
+#[test]
+fn derived_enums_decode_from_text_and_readers() {
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    enum Shape {
+        Unit,
+        #[serde(rename = "42")]
+        Quoted,
+        Newtype(f32),
+        Optional(Option<Box<Shape>>),
+        Tuple(u8, String),
+        Struct {
+            x: i64,
+            y: Vec<Shape>,
+        },
+        NoFields {},
+    }
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    struct Row {
+        id: u8,
+        shape: Shape,
+    }
+
+    let row = |id| Row {
+        id,
+        shape: Shape::Unit,
+    };
+    let table = vec![row(1), row(2)];
+    let toon = serde_toon::to_string(&table).unwrap();
+    assert_eq!(toon, "[2]{id,shape}:\n  1,Unit\n  2,Unit");
+    assert_eq!(serde_toon::from_str::<Vec<Row>>(&toon).unwrap(), table);
+
+    let shapes = vec![
+        Shape::Unit,
+        Shape::Quoted,
+        Shape::Newtype(0.5),
+        Shape::Optional(None),
+        Shape::Optional(Some(Box::new(Shape::Tuple(1, "a,b".into())))),
+        Shape::Struct {
+            x: -3,
+            y: vec![Shape::Unit, Shape::NoFields {}],
+        },
+    ];
+    let toon = serde_toon::to_string(&shapes).unwrap();
+    assert_eq!(
+        serde_toon::from_str::<Vec<Shape>>(&toon).unwrap(),
+        shapes,
+        "{toon}"
+    );
+    let streamed: Vec<Shape> = serde_toon::from_reader_streaming(toon.as_bytes()).unwrap();
+    assert_eq!(streamed, shapes);
+
+    for toon in ["Other", "Unit: 1", "Newtype", "Unit: null\nNewtype: 1", "7"] {
+        assert!(serde_toon::from_str::<Shape>(toon).is_err(), "{toon:?}");
+        assert!(serde_toon::from_reader_streaming::<Shape, _>(toon.as_bytes()).is_err());
+    }
 }
 
 #[test]
