@@ -3,8 +3,12 @@ mod pool;
 mod scan;
 mod serde;
 
+use std::any::TypeId;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read};
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 
 use ::serde::de::DeserializeOwned;
 use memchr::{memchr, memchr2, memchr3, memchr_iter};
@@ -112,9 +116,43 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
     options: &DecodeOptions,
 ) -> Result<T> {
     let mut decoder = Decoder::new(options);
-    let value = decoder.decode_reader_streaming(reader)?;
+    let mut value = decoder.decode_reader_streaming(reader)?;
+    if !decoder.has_private_key.get() {
+        // Deserializing a `Value` from a `Value` would rebuild every map.
+        match as_type::<T>(value) {
+            Ok(value) => return Ok(value),
+            Err(other) => value = other,
+        }
+    }
     serde_json::from_value(value)
         .map_err(|err| Error::deserialize_with_source(format!("deserialize failed: {err}"), err))
+}
+
+/// Returns `value` as it is when `T` is `Value`.
+fn as_type<T>(value: Value) -> std::result::Result<T, Value> {
+    /// `TypeId::of` needs `T: 'static`, which callers do not promise.
+    trait Typed {
+        fn id(&self) -> TypeId
+        where
+            Self: 'static;
+    }
+    impl<T> Typed for PhantomData<T> {
+        fn id(&self) -> TypeId
+        where
+            Self: 'static,
+        {
+            TypeId::of::<T>()
+        }
+    }
+    let typed: &dyn Typed = &PhantomData::<T>;
+    // SAFETY: Only the lifetime bound changes, and `id` reads no data. Types that differ
+    // in lifetimes alone share an id, but `Value` has no lifetimes.
+    let typed = unsafe { std::mem::transmute::<&dyn Typed, &(dyn Typed + 'static)>(typed) };
+    if typed.id() != TypeId::of::<Value>() {
+        return Err(value);
+    }
+    // SAFETY: `T` is `Value`, and `ManuallyDrop` leaves the copy as the only owner.
+    Ok(unsafe { std::mem::transmute_copy::<ManuallyDrop<Value>, T>(&ManuallyDrop::new(value)) })
 }
 
 pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
@@ -217,6 +255,8 @@ struct Decoder {
     indent_size: usize,
     strict: bool,
     header_depths: Vec<usize>,
+    /// A key means something to `serde_json` alone, depending on its features.
+    has_private_key: Cell<bool>,
 }
 
 type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
@@ -228,6 +268,7 @@ impl Decoder {
             indent_size,
             strict: options.strict,
             header_depths: Vec::new(),
+            has_private_key: Cell::new(false),
         }
     }
 
@@ -467,11 +508,15 @@ impl Decoder {
 
     fn parse_key_token(&self, token: &str) -> Result<String> {
         let token = trim_ascii(token);
-        if token.starts_with('"') {
-            self.parse_quoted(token)
+        let key = if token.starts_with('"') {
+            self.parse_quoted(token)?
         } else {
-            Ok(token.to_string())
+            token.to_string()
+        };
+        if key.starts_with("$serde_json::private::") {
+            self.has_private_key.set(true);
         }
+        Ok(key)
     }
 
     fn parse_quoted(&self, token: &str) -> Result<String> {
