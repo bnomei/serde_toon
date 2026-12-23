@@ -276,9 +276,17 @@ fn copy_layout(layout: &Map<String, Value>) -> Map<String, Value> {
     row
 }
 
+/// Sets a value of a copied layout. Those are null, so the old one needs no destructor.
+fn fill(slot: &mut Value, value: Value) {
+    let empty = std::mem::replace(slot, value);
+    debug_assert!(empty.is_null());
+    std::mem::forget(empty);
+}
+
 /// Converts a token that the parser accepted as a number.
 fn number_value(token: &str) -> Option<serde_json::Number> {
-    if token != "-0" {
+    // The parser keeps most integers itself, so most of these tokens are decimals.
+    if token != "-0" && !token.bytes().any(|byte| byte == b'.') {
         if let Ok(value) = token.parse::<i64>() {
             return Some(value.into());
         }
@@ -331,7 +339,7 @@ fn array_to_values(
             }
         };
         for (value, pair) in map.values_mut().zip(pairs) {
-            *value = arena_to_value(arena, strings, pair.value)?;
+            fill(value, arena_to_value(arena, strings, pair.value)?);
         }
         items.push(Value::Object(map));
     }
@@ -883,11 +891,16 @@ impl Decoder {
         Ok(match token {
             "" => Value::String(String::new()),
             "[]" => Value::String("[]".into()),
-            _ => match self.parse_value_token(token)? {
+            _ if token.starts_with('"') => {
+                let text = self.parse_quoted(token)?;
                 // visit_string can observe capacity; keep the old clone for shortened escapes.
-                Value::String(s) if s.capacity() > s.len() => Value::String(s.clone()),
-                value => value,
-            },
+                Value::String(if text.capacity() > text.len() {
+                    text.clone()
+                } else {
+                    text
+                })
+            }
+            _ => return self.parse_value_token(token),
         })
     }
 
@@ -900,9 +913,9 @@ impl Decoder {
             let mut row = copy_layout(&fields.row);
             for (value, field) in row.values_mut().zip(&fields.entries) {
                 if let Some(children) = &field.children {
-                    *value = Value::Object(Self::fill_row(children, cells)?);
+                    fill(value, Value::Object(Self::fill_row(children, cells)?));
                 } else if let Some(cell) = cells.next() {
-                    *value = cell?;
+                    fill(value, cell?);
                 }
             }
             return Ok(row);
