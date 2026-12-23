@@ -12,6 +12,8 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde::ser::{self, Impossible, Serialize, SerializeMap as _, Serializer as _};
 use serde_json::{Error, Number, Value};
 
+use crate::text::string::is_canonical_unquoted_key;
+
 type Result<T> = std::result::Result<T, Error>;
 
 /// Up to this many keys, comparing all pairs is cheaper than hashing them.
@@ -24,10 +26,16 @@ pub(super) enum Node {
     Int(i64),
     Uint(u64),
     Float(f64),
-    /// A range of `Document::text`. Object keys use this node too.
+    /// A range of `Document::text`.
     String {
         start: usize,
         len: usize,
+    },
+    /// Like `String`, for the key of an object. Repeated keys share one range.
+    Key {
+        start: usize,
+        len: usize,
+        needs_quotes: bool,
     },
     /// `size` counts this node and everything below it.
     Array {
@@ -101,14 +109,16 @@ impl Document {
 
     pub(super) fn string(&self, at: usize) -> &str {
         match self.nodes[at] {
-            Node::String { start, len } => &self.text[start..start + len],
+            Node::String { start, len } | Node::Key { start, len, .. } => {
+                &self.text[start..start + len]
+            }
             _ => unreachable!("node {at} is not a string"),
         }
     }
 
     /// Compares bytes, which spares `string`'s character boundary checks.
-    fn is_text(&self, at: usize, text: &str) -> bool {
-        matches!(self.nodes[at], Node::String { start, len }
+    fn is_key(&self, at: usize, text: &str) -> bool {
+        matches!(self.nodes[at], Node::Key { start, len, .. }
             if self.text.as_bytes()[start..start + len] == *text.as_bytes())
     }
 
@@ -228,14 +238,20 @@ impl Document {
             open.key = Some(unused);
         }
         if let (Some(twin), Some(at)) = (open.twin, open.twin_key) {
-            if at < twin + self.nodes[twin].size() && self.is_text(at, key) {
+            if at < twin + self.nodes[twin].size() && self.is_key(at, key) {
                 self.nodes.push(self.nodes[at]);
                 self.twin = Some(at + 1);
                 return;
             }
             open.twin_key = None;
         }
-        self.push_str(key);
+        let start = self.text.len();
+        self.text.push_str(key);
+        self.nodes.push(Node::Key {
+            start,
+            len: key.len(),
+            needs_quotes: !is_canonical_unquoted_key(key),
+        });
         self.twin = open.last_value;
     }
 

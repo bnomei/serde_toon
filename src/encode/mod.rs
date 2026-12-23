@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use self::document::{Document, Node};
 use crate::num::number::append_f64;
-use crate::text::string::{analyze_string, escape_string_into_bytes, is_canonical_unquoted_key};
+use crate::text::string::{analyze_string, escape_string_into_bytes};
 use crate::{EncodeOptions, Error, Indent, Result};
 
 /// `to_writer` collects this many bytes before it calls the writer.
@@ -578,7 +578,13 @@ impl<'d, S: Sink> Encoder<'d, S> {
 
     fn append_key(&mut self, at: usize) {
         let key = self.document.string(at);
-        if is_canonical_unquoted_key(key) {
+        if matches!(
+            self.node(at),
+            Node::Key {
+                needs_quotes: false,
+                ..
+            }
+        ) {
             self.out.extend_from_slice(key.as_bytes());
         } else {
             self.out.push(b'"');
@@ -599,7 +605,7 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 .extend_from_slice(itoa::Buffer::new().format(value).as_bytes()),
             Node::Float(value) => append_f64(&mut self.out, value),
             Node::String { .. } => self.append_string(self.document.string(at)),
-            Node::Null | Node::Array { .. } | Node::Object { .. } => {
+            Node::Null | Node::Key { .. } | Node::Array { .. } | Node::Object { .. } => {
                 self.out.extend_from_slice(b"null");
             }
         }
