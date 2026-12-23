@@ -761,12 +761,7 @@ impl Decoder {
                 }
                 b'\t' => {
                     // Leave possible empty TSV cells for the scope-aware parser.
-                    if indent_columns > 0
-                        && indent_columns.is_multiple_of(self.indent_size)
-                        && line.as_bytes()[..indent_chars]
-                            .iter()
-                            .all(|&byte| byte == b' ')
-                    {
+                    if possible_tsv && indent_chars == spaces {
                         break;
                     }
                     if self.strict {

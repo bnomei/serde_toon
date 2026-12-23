@@ -34,6 +34,8 @@ struct ArenaParser<'a, 'b> {
     null_node: Option<usize>,
     empty_string_node: Option<usize>,
     validate: bool,
+    /// The last blank line looked past, and the line with content after it.
+    blank_run: Option<(usize, usize)>,
 }
 
 impl<'a, 'b> ArenaParser<'a, 'b> {
@@ -47,6 +49,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             null_node: None,
             empty_string_node: None,
             validate,
+            blank_run: None,
         }
     }
 
@@ -351,11 +354,12 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     idx += 1;
                     continue;
                 }
-                let mut peek = idx + 1;
-                while peek < scan.lines.len() && scan.lines[peek].is_blank {
-                    peek += 1;
-                }
-                if peek >= scan.lines.len() || scan.lines[peek].level <= base_level {
+                let next = self.next_content(scan, idx);
+                if scan
+                    .lines
+                    .get(next)
+                    .is_none_or(|line| line.level <= base_level)
+                {
                     break;
                 }
                 return Err(self.attach_location_for_line(
@@ -477,11 +481,12 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     idx += 1;
                     continue;
                 }
-                let mut peek = idx + 1;
-                while peek < scan.lines.len() && scan.lines[peek].is_blank {
-                    peek += 1;
-                }
-                if peek >= scan.lines.len() || scan.lines[peek].level <= base_level {
+                let next = self.next_content(scan, idx);
+                if scan
+                    .lines
+                    .get(next)
+                    .is_none_or(|line| line.level <= base_level)
+                {
                     break;
                 }
                 return Err(self.attach_location_for_line(
@@ -609,11 +614,12 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     idx += 1;
                     continue;
                 }
-                let mut peek = idx + 1;
-                while peek < scan.lines.len() && scan.lines[peek].is_blank {
-                    peek += 1;
-                }
-                if peek >= scan.lines.len() || scan.lines[peek].level < item_level {
+                let next = self.next_content(scan, idx);
+                if scan
+                    .lines
+                    .get(next)
+                    .is_none_or(|line| line.level < item_level)
+                {
                     break;
                 }
                 return Err(self.attach_location_for_line(
@@ -813,17 +819,20 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             }
             if line.is_blank {
                 if self.strict && reject_internal_blank && !pairs.is_empty() {
-                    let mut peek = idx + 1;
-                    while peek < scan.lines.len() && scan.lines[peek].is_blank {
-                        peek += 1;
-                    }
-                    if peek < scan.lines.len() && scan.lines[peek].level >= base_level {
+                    let next = self.next_content(scan, idx);
+                    if scan
+                        .lines
+                        .get(next)
+                        .is_some_and(|line| line.level >= base_level)
+                    {
                         return Err(self.attach_location_for_line(
                             scan,
                             idx,
                             Error::decode("blank line not allowed inside list item"),
                         ));
                     }
+                    idx = next;
+                    continue;
                 }
                 idx += 1;
                 continue;
@@ -1441,6 +1450,18 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok(true)
     }
 
+    /// Finds the next line with content. Every block that a blank line may end asks for
+    /// the same one, so the answer is kept.
+    fn next_content(&mut self, scan: &ScanResult, idx: usize) -> usize {
+        if let Some((_, next)) = self.blank_run.filter(|&(start, _)| start == idx) {
+            return next;
+        }
+        let blanks = scan.lines[idx..].iter().take_while(|line| line.is_blank);
+        let next = idx + blanks.count();
+        self.blank_run = Some((idx, next));
+        next
+    }
+
     fn line_content(&self, line: &ScanLine) -> &'a str {
         &self.arena.input[line.start..line.end]
     }
@@ -1460,49 +1481,41 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         {
             return Ok(());
         }
-        for (header_idx, line) in scan.lines.iter().enumerate() {
-            if line.is_blank {
+        // The lines whose span may still be open, by strictly increasing level. All but
+        // the last have content below them.
+        let mut open: Vec<(usize, &'a str)> = Vec::new();
+        let mut lines = scan.lines.iter().enumerate().peekable();
+        while let Some((idx, line)) = lines.next() {
+            if line.is_comment {
                 continue;
             }
-            let content = trim_ascii(self.line_content(line));
-            let (candidate, header_level) = if let Some(rest) = content.strip_prefix("- ") {
+            if !line.is_blank {
+                let content = trim_ascii(self.line_content(line));
                 // A keyed field carried by a list marker stands one level
                 // deeper than the marker for scope purposes (§10).
-                (rest, line.level + usize::from(!rest.starts_with('[')))
-            } else {
-                (content, line.level)
-            };
-            let Ok(Some(header)) = self.parse_array_header(candidate) else {
-                continue;
-            };
-            if header.inline.is_some() {
+                let (candidate, level) = match content.strip_prefix("- ") {
+                    Some(rest) => (rest, line.level + usize::from(!rest.starts_with('['))),
+                    None => (content, line.level),
+                };
+                while open.pop_if(|(level, _)| *level >= line.level).is_some() {}
+                open.push((level, candidate));
                 continue;
             }
-
-            let mut started = false;
-            for (idx, following) in scan.lines.iter().enumerate().skip(header_idx + 1) {
-                if following.is_comment {
-                    continue;
+            while lines.next_if(|(_, line)| line.is_blank).is_some() {}
+            let Some((_, next)) = lines.peek() else {
+                break;
+            };
+            let started = &open[..open.len().saturating_sub(1)];
+            for &(level, candidate) in started {
+                if next.level > level
+                    && matches!(self.parse_array_header(candidate), Ok(Some(header)) if header.inline.is_none())
+                {
+                    return Err(self.attach_location_for_line(
+                        scan,
+                        idx,
+                        Error::decode("blank line not allowed inside array header span"),
+                    ));
                 }
-                if following.is_blank {
-                    if started {
-                        let next_content =
-                            scan.lines.iter().skip(idx + 1).find(|next| !next.is_blank);
-                        if next_content.is_none_or(|next| next.level <= header_level) {
-                            break;
-                        }
-                        return Err(self.attach_location_for_line(
-                            scan,
-                            idx,
-                            Error::decode("blank line not allowed inside array header span"),
-                        ));
-                    }
-                    continue;
-                }
-                if following.level <= header_level {
-                    break;
-                }
-                started = true;
             }
         }
         Ok(())
