@@ -344,48 +344,16 @@ fn is_root_array_header(input: &str) -> bool {
 
 fn find_json_quoted_key(input: &str) -> Option<usize> {
     let bytes = input.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'"' {
-            let start = idx;
-            idx += 1;
-            let mut escape = false;
-            while idx < bytes.len() {
-                let byte = bytes[idx];
-                if escape {
-                    escape = false;
-                    idx += 1;
-                    continue;
-                }
-                if byte == b'\\' {
-                    escape = true;
-                    idx += 1;
-                    continue;
-                }
-                if byte == b'"' {
-                    idx += 1;
-                    break;
-                }
-                idx += 1;
-            }
-            if idx >= bytes.len() {
-                break;
-            }
-            let mut lookahead = idx;
-            while lookahead < bytes.len()
-                && matches!(bytes[lookahead], b' ' | b'\t' | b'\r' | b'\n')
-            {
-                lookahead += 1;
-            }
-            if lookahead < bytes.len() && bytes[lookahead] == b':' {
-                return Some(start);
-            }
-            idx = lookahead;
-            continue;
+    let mut at = 0;
+    loop {
+        let start = at + memchr::memchr(b'"', &bytes[at..])?;
+        at = decode::skip_quoted(bytes, start + 1)?;
+        let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+        at += bytes[at..].iter().position(|byte| !is_space(byte))?;
+        if bytes[at] == b':' {
+            return Some(start);
         }
-        idx += 1;
     }
-    None
 }
 
 fn has_toon_key_token(input: &str) -> bool {

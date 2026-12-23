@@ -2053,7 +2053,7 @@ fn find_unquoted(line: &str, a: u8, b: u8) -> Result<Option<usize>> {
 }
 
 /// Returns the position after the quote that ends the string `at` lies in.
-fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
+pub(crate) fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
     loop {
         at += memchr2(b'"', b'\\', bytes.get(at..)?)?;
         if bytes[at] == b'"' {
