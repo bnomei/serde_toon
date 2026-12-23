@@ -5,13 +5,18 @@ use crate::{Error, Result};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScanLine {
-    pub raw_start: usize,
-    pub indent: usize,
-    pub level: usize,
+    /// The content without indentation and trailing spaces is `start..end`.
     pub start: usize,
     pub end: usize,
+    level: u32,
     pub is_blank: bool,
     pub is_comment: bool,
+}
+
+impl ScanLine {
+    pub fn level(&self) -> usize {
+        self.level as usize
+    }
 }
 
 #[derive(Debug)]
@@ -113,11 +118,9 @@ fn build_line(
         rest.first() == Some(&b'\t') && (spaces == 0 || !spaces.is_multiple_of(indent_size));
     if rest.is_empty() || (indent_tab && rest.iter().all(|&byte| matches!(byte, b' ' | b'\t'))) {
         return Ok(ScanLine {
-            raw_start: start,
-            indent: 0,
-            level: 0,
             start,
             end,
+            level: 0,
             is_blank: true,
             is_comment: false,
         });
@@ -142,11 +145,9 @@ fn build_line(
     // lines inside an array scope.
     if rest.first() == Some(&b'#') {
         return Ok(ScanLine {
-            raw_start: start,
-            indent: 0,
-            level: 0,
             start: end,
             end,
+            level: 0,
             is_blank: true,
             is_comment: true,
         });
@@ -154,14 +155,11 @@ fn build_line(
     if strict && !indent_columns.is_multiple_of(indent_size) {
         return Err(Error::decode("invalid indentation"));
     }
-    let level = indent_columns / indent_size;
-    let content_start = start + indent_chars;
     Ok(ScanLine {
-        raw_start: start,
-        indent: indent_columns,
-        level,
-        start: content_start,
+        start: start + indent_chars,
         end,
+        // No line is indented by 4 billion levels.
+        level: u32::try_from(indent_columns / indent_size).unwrap_or(u32::MAX),
         is_blank: false,
         is_comment: false,
     })

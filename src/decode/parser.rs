@@ -90,12 +90,14 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             .position(|line| !line.is_blank)
             .unwrap_or(0);
         let first_line = &scan.lines[first_non_blank_idx];
+        let before = &self.arena.input.as_bytes()[..first_line.start];
+        let is_indented = matches!(before.last(), Some(b' ' | b'\t'));
         let first_content = trim_ascii(self.line_content(first_line));
         if first_content.starts_with('\t') {
             return Err(Error::decode("tabs not allowed in indentation"));
         }
         if first_content == "[]" {
-            if self.strict && first_line.indent != 0 {
+            if self.strict && is_indented {
                 return Err(Error::decode("unexpected indentation"));
             }
             self.ensure_no_trailing_content(&scan, first_non_blank_idx + 1)?;
@@ -104,7 +106,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         if first_content.starts_with('[') {
             if let Some(header) = self.parse_array_header(first_content)? {
                 if header.key.is_none() {
-                    if first_line.indent != 0 {
+                    if is_indented {
                         return Err(self.attach_location_for_line(
                             &scan,
                             first_non_blank_idx,
@@ -120,13 +122,13 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             }
         }
 
-        if scan.non_blank == 1 && (first_line.indent == 0 || !self.strict) {
+        if scan.non_blank == 1 && (!is_indented || !self.strict) {
             return self
                 .decode_single_line(first_content, &scan)
                 .map_err(|err| self.attach_location_for_slice(&scan, first_content, err));
         }
 
-        if scan.non_blank == 1 && self.strict && first_line.indent != 0 {
+        if scan.non_blank == 1 && self.strict && is_indented {
             return Err(self.attach_location_for_line(
                 &scan,
                 first_non_blank_idx,
@@ -370,7 +372,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 if scan
                     .lines
                     .get(next)
-                    .is_none_or(|line| line.level <= base_level)
+                    .is_none_or(|line| line.level() <= base_level)
                 {
                     break;
                 }
@@ -380,10 +382,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     Error::decode("blank line not allowed in keyed object"),
                 ));
             }
-            if line.level <= base_level {
+            if line.level() <= base_level {
                 break;
             }
-            if line.level != base_level + 1 {
+            if line.level() != base_level + 1 {
                 return Err(self.attach_location_for_line(
                     scan,
                     idx,
@@ -497,7 +499,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 if scan
                     .lines
                     .get(next)
-                    .is_none_or(|line| line.level <= base_level)
+                    .is_none_or(|line| line.level() <= base_level)
                 {
                     break;
                 }
@@ -507,7 +509,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     Error::decode("blank line not allowed in array"),
                 ));
             }
-            let level = line.level;
+            let level = line.level();
             if row_level.is_none() {
                 if level <= base_level {
                     return Ok((rows, idx));
@@ -629,7 +631,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 if scan
                     .lines
                     .get(next)
-                    .is_none_or(|line| line.level < item_level)
+                    .is_none_or(|line| line.level() < item_level)
                 {
                     break;
                 }
@@ -639,7 +641,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     Error::decode("blank line not allowed in array"),
                 ));
             }
-            let level = line.level;
+            let level = line.level();
             if level < item_level {
                 break;
             }
@@ -805,7 +807,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     if scan
                         .lines
                         .get(next)
-                        .is_some_and(|line| line.level >= base_level)
+                        .is_some_and(|line| line.level() >= base_level)
                     {
                         return Err(self.attach_location_for_line(
                             scan,
@@ -819,7 +821,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 idx += 1;
                 continue;
             }
-            let level = line.level;
+            let level = line.level();
             if level < base_level {
                 break;
             }
@@ -1235,6 +1237,16 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         &self.arena.input[line.start..line.end]
     }
 
+    /// Where the line begins, including its indentation. Only errors need this.
+    fn line_start(&self, line: &ScanLine) -> usize {
+        let before = &self.arena.input[..line.start];
+        match before.rfind('\n') {
+            Some(newline) => newline + 1,
+            None if before.starts_with('\u{feff}') => '\u{feff}'.len_utf8(),
+            None => 0,
+        }
+    }
+
     fn reject_blanks_in_header_spans(&self, scan: &ScanResult) -> Result<()> {
         if !self.strict {
             return Ok(());
@@ -1263,10 +1275,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 // A keyed field carried by a list marker stands one level
                 // deeper than the marker for scope purposes (§10).
                 let (candidate, level) = match content.strip_prefix("- ") {
-                    Some(rest) => (rest, line.level + usize::from(!rest.starts_with('['))),
-                    None => (content, line.level),
+                    Some(rest) => (rest, line.level() + usize::from(!rest.starts_with('['))),
+                    None => (content, line.level()),
                 };
-                while open.pop_if(|(level, _)| *level >= line.level).is_some() {}
+                while open.pop_if(|(level, _)| *level >= line.level()).is_some() {}
                 open.push((level, candidate));
                 continue;
             }
@@ -1276,7 +1288,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             let started = &open[..open.len().saturating_sub(1)];
             for &(level, candidate) in started {
-                if next.level > level
+                if next.level() > level
                     && matches!(self.parse_array_header(candidate), Ok(Some(header)) if header.inline.is_none())
                 {
                     return Err(self.attach_location_for_line(
@@ -1309,7 +1321,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     fn location_from_offset(&self, scan: &ScanResult, offset: usize) -> Option<Location> {
         for (idx, line) in scan.lines.iter().enumerate() {
             if offset <= line.end {
-                let column = offset.saturating_sub(line.raw_start);
+                let column = offset.saturating_sub(self.line_start(line));
                 return Some(Location {
                     offset,
                     line: idx + 1,
@@ -1334,7 +1346,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let offset = scan
             .lines
             .get(line_idx)
-            .map(|line| line.raw_start)
+            .map(|line| self.line_start(line))
             .unwrap_or(0);
         self.attach_location_from_offset(scan, offset, err)
     }
