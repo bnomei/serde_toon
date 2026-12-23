@@ -441,6 +441,22 @@ fn canonicalize_numbers_in_place(value: &mut Value) {
                 *number = integer.into();
                 return;
             }
+            // Below 2^53 an integral float has one exact integer. From 1e-5 to 1e16 any
+            // other float already prints as a plain decimal.
+            const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+            if let Some(float) = number.as_f64() {
+                if float.abs() <= MAX_EXACT && float.fract() == 0.0 {
+                    *number = (float as i64).into();
+                    return;
+                }
+                if (1e-5..1e16).contains(&float.abs()) && float.fract() != 0.0 {
+                    // Rebuild it too: arbitrary_precision keeps spellings such as "1.50".
+                    if let Some(canonical) = serde_json::Number::from_f64(float) {
+                        *number = canonical;
+                    }
+                    return;
+                }
+            }
             let canonical = crate::num::number::format_json_number(number);
             if let Ok(Value::Number(parsed)) = serde_json::from_str::<Value>(&canonical) {
                 *number = parsed;
