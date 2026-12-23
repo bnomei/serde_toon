@@ -218,6 +218,11 @@ fn value_as<T>(value: Value) -> T {
     unsafe { std::mem::transmute_copy::<ManuallyDrop<Value>, T>(&ManuallyDrop::new(value)) }
 }
 
+pub(crate) fn as_value<T>(value: &T) -> Option<&Value> {
+    // SAFETY: `T` is `Value`.
+    is_value::<T>().then(|| unsafe { &*std::ptr::from_ref(value).cast() })
+}
+
 pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
     let mut arena = pool::take_arena(input);
     let result = (|| {

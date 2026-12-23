@@ -106,6 +106,8 @@ pub(super) struct Document {
     /// A `Serialize` impl ignored an error. Objects that never closed may have left
     /// repeated keys in lists that others share.
     ignored_error: bool,
+    /// The keys come from maps, so none repeats in an object.
+    has_unique_keys: bool,
 }
 
 /// Prefix of the names that `serde_json` gives to numbers (with `arbitrary_precision`)
@@ -158,6 +160,7 @@ impl Document {
             twin: None,
             has_private_key: false,
             ignored_error: false,
+            has_unique_keys: false,
         }
     }
 
@@ -183,6 +186,7 @@ impl Document {
 
     pub(super) fn from_value(value: &Value, delimiter: char) -> Self {
         let mut document = Self::new(delimiter);
+        document.has_unique_keys = true;
         document.push_value(value);
         document
     }
@@ -487,7 +491,7 @@ impl Document {
     }
 
     fn close_object(&mut self, mut open: OpenObject) {
-        if open.shared < open.len || self.ignored_error {
+        if !self.has_unique_keys && (open.shared < open.len || self.ignored_error) {
             self.drop_duplicate_keys(&mut open);
         }
         let (flat, dense) = self.unchanged_since(open.start);

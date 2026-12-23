@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use self::document::{Document, Key, Node};
+use crate::decode::as_value;
 use crate::text::string::escape_string_into_bytes;
 use crate::{EncodeOptions, Error, Indent, Result};
 
@@ -99,7 +100,11 @@ fn validate_options(options: &EncodeOptions) -> Result<()> {
 }
 
 fn serialize<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Document> {
-    Document::from_serialize(value, options.delimiter.as_char())
+    let delimiter = options.delimiter.as_char();
+    if let Some(value) = as_value(value) {
+        return Ok(Document::from_value(value, delimiter));
+    }
+    Document::from_serialize(value, delimiter)
         .map_err(|err| Error::serialize_with_source(format!("serialize failed: {err}"), err))
 }
 
