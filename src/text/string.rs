@@ -1,4 +1,4 @@
-use memchr::memchr;
+use memchr::{memchr, memchr3};
 use smallvec::SmallVec;
 
 pub trait ByteSink {
@@ -123,13 +123,21 @@ pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
     let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
         return (true, false);
     };
-    // Long text mostly has a line break early on, which settles the answer.
-    if bytes.len() > 64 && find_escape(bytes).is_some() {
-        return (true, true);
-    }
-    let classes = bytes
-        .iter()
-        .fold(0, |classes, &byte| classes | CLASS[byte as usize]);
+    let classes = if bytes.len() <= 64 || !delimiter.is_ascii() {
+        bytes
+            .iter()
+            .fold(0, |classes, &byte| classes | CLASS[byte as usize])
+    } else if find_escape(bytes).is_some() {
+        // Searching long text takes less time than looking up every byte, and most of it has
+        // a line break or a comma early on.
+        ESCAPE
+    } else if memchr3(delimiter as u8, b':', b'[', bytes).is_some()
+        || memchr3(b']', b'{', b'}', bytes).is_some()
+    {
+        STRUCTURE
+    } else {
+        0
+    };
     if classes & ESCAPE != 0 {
         return (true, true);
     }
