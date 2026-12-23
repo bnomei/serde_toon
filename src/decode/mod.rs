@@ -125,9 +125,9 @@ pub fn from_slice<T: DeserializeOwned>(input: &[u8], options: &DecodeOptions) ->
 /// Decode a value from a reader by buffering the entire input into memory.
 ///
 /// This reads all bytes from `reader` into a `Vec<u8>` before decoding, so large or
-/// untrusted inputs can exhaust memory. Prefer [`from_reader_streaming`] for
-/// incremental, bounded-memory processing. For alternate decoding behavior, see
-/// [`DecodeOptions`].
+/// untrusted inputs can exhaust memory. [`from_reader_streaming`] reads line by line and
+/// keeps the decoded value in memory, but not the text. For alternate decoding behavior,
+/// see [`DecodeOptions`].
 pub fn from_reader<T: DeserializeOwned, R: Read>(
     mut reader: R,
     options: &DecodeOptions,
