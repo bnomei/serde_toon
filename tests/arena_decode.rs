@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use serde_toon::{decode_to_value_with_options, DecodeOptions};
 
 #[derive(Debug, Deserialize)]
@@ -173,4 +173,21 @@ fn every_entry_point_keeps_its_own_negative_zero() {
     assert_eq!(plain.to_string(), "0.0");
     let canonical = decode_to_value_with_options("-0", &options).unwrap();
     assert_eq!(canonical.to_string(), "0");
+}
+
+#[test]
+fn similar_objects_keep_their_own_keys() {
+    // Objects with keys that were seen before are copied from an earlier one.
+    let object = |i: usize| match i % 5 {
+        0 => json!({"a": i, "b": "x"}),
+        1 => json!({"a": i, "b": "x", "c": null}),
+        2 => json!({"a": i, "c": "x"}),
+        3 => json!({"b": i, "a": "x"}),
+        _ => json!({"c": {"a": i, "b": i}, "b": "x"}),
+    };
+    let value: Value = (0..60).map(|i| (format!("o{i}"), object(i))).collect();
+    let input = serde_toon::to_string(&value).unwrap();
+    let decoded = serde_toon::decode_to_value(&input).unwrap();
+    // Compares the order of keys too.
+    assert_eq!(decoded.to_string(), value.to_string());
 }

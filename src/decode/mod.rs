@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use crate::arena::{ArenaView, NodeData, NodeKind, Pair, StringRef};
+use crate::arena::{ArenaView, Node, NodeData, NodeKind, Pair, StringRef};
 use crate::{DecodeOptions, Error, Indent, Location, Result};
 
 #[cfg(feature = "parallel")]
@@ -42,6 +42,12 @@ const MIN_MOVED_TEXT: usize = 1024;
 
 /// A shared map layout costs one extra map, so use it only for this many rows or more.
 const MIN_LAYOUT_ROWS: usize = 3;
+
+/// Layouts cost some extra maps, so use them only if at least this many keys are repeated.
+const MIN_REPEATED_KEYS: usize = 32;
+
+/// Every object is compared with up to this many layouts.
+const MAX_LAYOUTS: usize = 16;
 
 pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Result<T> {
     let mut arena = pool::take_arena(input);
@@ -93,7 +99,11 @@ pub fn from_str_parallel<T: DeserializeOwned + Send>(
         let to_values = is_value::<T>() && !has_private_key(&arena);
         let decode = |children: &[usize]| -> Result<Vec<T>> {
             if to_values {
-                let values = array_to_values(&arena, &mut [], children, Numbers::Typed)?;
+                let values = array_to_values(
+                    &arena,
+                    &mut ValueParts::new(&arena, &mut [], Numbers::Typed),
+                    children,
+                )?;
                 return Ok(values.into_iter().map(value_as).collect());
             }
             children
@@ -231,18 +241,95 @@ enum Numbers {
 
 fn into_value(arena: &mut ArenaView<'_>, root: usize, numbers: Numbers) -> Result<Value> {
     let mut strings = std::mem::take(&mut arena.strings);
-    let value = arena_to_value(arena, &mut strings, root, numbers);
+    let mut parts = ValueParts::new(arena, &mut strings, numbers);
+    let value = arena_to_value(arena, &mut parts, root);
     arena.strings = strings;
     value
 }
 
-/// Moves unescaped text out of `strings`, the arena's own list. The list is empty when
-/// threads share the arena, and then text is copied.
+/// What the parts of one `Value` are made from.
+struct ValueParts<'a> {
+    /// The arena's own list, to move unescaped text out of. The list is empty when threads
+    /// share the arena, and then text is copied.
+    strings: &'a mut [StringRef],
+    numbers: Numbers,
+    /// The layouts of the last objects with new keys. No room if the document hardly repeats
+    /// its keys.
+    layouts: Vec<Layout>,
+    /// Which layout to replace when there is no room.
+    oldest: usize,
+}
+
+/// The keys of an object that others may repeat.
+struct Layout {
+    first_pair: usize,
+    len: usize,
+    /// Whether a second object had these keys. Two objects would not pay for the map.
+    repeated: bool,
+    /// A map with these keys and null values, made for the third object.
+    map: Option<Box<Map<String, Value>>>,
+}
+
+impl<'a> ValueParts<'a> {
+    fn new(arena: &ArenaView<'_>, strings: &'a mut [StringRef], numbers: Numbers) -> Self {
+        let repeats_keys = arena.pairs.len() >= arena.keys.len() + MIN_REPEATED_KEYS;
+        Self {
+            strings,
+            numbers,
+            layouts: Vec::with_capacity(if repeats_keys { MAX_LAYOUTS } else { 0 }),
+            oldest: 0,
+        }
+    }
+
+    /// Finds a map with the keys of this object and null values, if two earlier objects had
+    /// the same keys in the same order.
+    fn layout(
+        &mut self,
+        arena: &ArenaView<'_>,
+        node: &Node,
+    ) -> Result<Option<&Map<String, Value>>> {
+        let pairs = arena.pairs(node);
+        if self.layouts.capacity() == 0 || pairs.is_empty() {
+            return Ok(None);
+        }
+        let known = self.layouts.iter().position(|layout| {
+            let known = &arena.pairs[layout.first_pair..][..layout.len];
+            known.len() == pairs.len() && known.iter().zip(pairs).all(|(a, b)| a.key == b.key)
+        });
+        let Some(known) = known else {
+            let layout = Layout {
+                first_pair: node.first_child,
+                len: pairs.len(),
+                repeated: false,
+                map: None,
+            };
+            if self.layouts.len() < MAX_LAYOUTS {
+                self.layouts.push(layout);
+            } else {
+                self.layouts[self.oldest] = layout;
+                self.oldest = (self.oldest + 1) % MAX_LAYOUTS;
+            }
+            return Ok(None);
+        };
+        let layout = &mut self.layouts[known];
+        if !std::mem::replace(&mut layout.repeated, true) {
+            return Ok(None);
+        }
+        if layout.map.is_none() {
+            let mut map = Map::with_capacity(pairs.len());
+            for pair in pairs {
+                map.insert(object_key(arena, pair)?.to_string(), Value::Null);
+            }
+            layout.map = Some(Box::new(map));
+        }
+        Ok(layout.map.as_deref())
+    }
+}
+
 fn arena_to_value(
     arena: &ArenaView<'_>,
-    strings: &mut [StringRef],
+    parts: &mut ValueParts<'_>,
     node_index: usize,
-    numbers: Numbers,
 ) -> Result<Value> {
     let node = &arena.nodes[node_index];
     match node.kind {
@@ -253,7 +340,7 @@ fn arena_to_value(
         },
         NodeKind::String => {
             if let NodeData::String(index) = node.data {
-                if let Some(StringRef::Owned(value)) = strings.get_mut(index) {
+                if let Some(StringRef::Owned(value)) = parts.strings.get_mut(index) {
                     if value.len() < MIN_MOVED_TEXT {
                         return Ok(Value::String(value.clone()));
                     }
@@ -272,23 +359,28 @@ fn arena_to_value(
                 return Ok(Value::Number(value.into()));
             }
             let token = arena.node_text(node);
-            let number = match (token, numbers) {
+            let number = match (token, parts.numbers) {
                 (Some("-0"), Numbers::Plain) => serde_json::Number::from_f64(0.0),
                 _ => token.and_then(number_value),
             };
             let mut number = number.ok_or_else(|| Error::decode("invalid number"))?;
-            if numbers == Numbers::Canonical {
+            if parts.numbers == Numbers::Canonical {
                 crate::canonicalize_number(&mut number);
             }
             Ok(Value::Number(number))
         }
-        NodeKind::Array => {
-            array_to_values(arena, strings, arena.children(node), numbers).map(Value::Array)
-        }
+        NodeKind::Array => array_to_values(arena, parts, arena.children(node)).map(Value::Array),
         NodeKind::Object => {
+            if let Some(layout) = parts.layout(arena, node)? {
+                let mut map = copy_layout(layout);
+                for (value, pair) in map.values_mut().zip(arena.pairs(node)) {
+                    fill(value, arena_to_value(arena, parts, pair.value)?);
+                }
+                return Ok(Value::Object(map));
+            }
             let mut map = Map::with_capacity(node.child_len);
             for pair in arena.pairs(node) {
-                let value = arena_to_value(arena, strings, pair.value, numbers)?;
+                let value = arena_to_value(arena, parts, pair.value)?;
                 map.insert(object_key(arena, pair)?.to_string(), value);
             }
             Ok(Value::Object(map))
@@ -330,9 +422,8 @@ fn number_value(token: &str) -> Option<serde_json::Number> {
 
 fn array_to_values(
     arena: &ArenaView<'_>,
-    strings: &mut [StringRef],
+    parts: &mut ValueParts<'_>,
     children: &[usize],
-    numbers: Numbers,
 ) -> Result<Vec<Value>> {
     let mut items = Vec::with_capacity(children.len());
     let mut layout: Option<Map<String, Value>> = None;
@@ -340,7 +431,7 @@ fn array_to_values(
     for (index, &child) in children.iter().enumerate() {
         let row = &arena.nodes[child];
         if row.kind != NodeKind::Object {
-            items.push(arena_to_value(arena, strings, child, numbers)?);
+            items.push(arena_to_value(arena, parts, child)?);
             continue;
         }
         let pairs = arena.pairs(row);
@@ -350,13 +441,13 @@ fn array_to_values(
         previous = pairs;
         if !same_keys {
             layout = None;
-            items.push(arena_to_value(arena, strings, child, numbers)?);
+            items.push(arena_to_value(arena, parts, child)?);
             continue;
         }
         let mut map = match &layout {
             Some(layout) => copy_layout(layout),
             None if children.len() - index < MIN_LAYOUT_ROWS => {
-                items.push(arena_to_value(arena, strings, child, numbers)?);
+                items.push(arena_to_value(arena, parts, child)?);
                 continue;
             }
             None => {
@@ -368,7 +459,7 @@ fn array_to_values(
             }
         };
         for (value, pair) in map.values_mut().zip(pairs) {
-            fill(value, arena_to_value(arena, strings, pair.value, numbers)?);
+            fill(value, arena_to_value(arena, parts, pair.value)?);
         }
         items.push(Value::Object(map));
     }
