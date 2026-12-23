@@ -113,7 +113,9 @@ pub(super) struct Document {
 const PRIVATE_NAME: &str = "$serde_json::private::";
 
 /// Lists with more room than this in bytes are freed instead of kept for the next document.
-const MAX_SPARE: usize = 1024 * 1024;
+/// That is enough for about 1.4 MB of output. Page faults for new lists would take almost as
+/// long as encoding, but a thread must not hold any amount of memory for its lifetime.
+const MAX_SPARE: usize = 8 * 1024 * 1024;
 
 thread_local! {
     /// The empty lists of the last document. Growing new ones for every document would cost
