@@ -212,6 +212,10 @@ impl Iterator for Children<'_> {
         self.at = value + self.nodes[value].size();
         Some((key, value))
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
 
 struct Encoder<'d, S> {
@@ -454,28 +458,31 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 columns: len,
             });
         }
-        // Most arrays that are not tables differ in length or hold an array.
+        // Most arrays that are not tables hold an array or differ in length.
         let could_be_row =
             |row| matches!(self.node(row), Node::Object { len: other, .. } if other == len);
-        if !rows.clone().all(|(_, row)| could_be_row(row)) {
+        if self.holds_array(first) || !rows.clone().all(|(_, row)| could_be_row(row)) {
             return None;
         }
         let rows: Vec<usize> = rows.map(|(_, row)| row).collect();
         self.grid(&rows).map(Table::Grid)
     }
 
+    fn holds_array(&self, object: usize) -> bool {
+        self.children(object)
+            .any(|(_, value)| matches!(self.node(value), Node::Array { .. }))
+    }
+
     /// Lines up rows of equal length by key, following the order of the first row.
     fn grid(&self, rows: &[usize]) -> Option<Grid> {
         let first = self.children(rows[0]);
         let columns = first.left;
-        if columns == 0
-            || first
-                .clone()
-                .any(|(_, value)| matches!(self.node(value), Node::Array { .. }))
-        {
+        if columns == 0 || self.holds_array(rows[0]) {
             return None;
         }
-        let names: Vec<usize> = first.filter_map(|(key, _)| key).collect();
+        let names: Vec<usize> = first
+            .map(|(key, _)| key.expect("a row is an object"))
+            .collect();
         let mut positions = None;
         let mut cells = vec![0; rows.len() * columns];
         for (&row, cells) in rows.iter().zip(cells.chunks_exact_mut(columns)) {
@@ -498,18 +505,19 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 cells[column] = value;
             }
         }
-        let children = (0..columns)
-            .map(|column| {
-                let mut values = cells[column..].iter().step_by(columns).copied();
-                if self.node(cells[column]).is_scalar() {
-                    return values
-                        .all(|value| self.node(value).is_scalar())
-                        .then_some(None);
-                }
+        // Collecting into an `Option` would forget the length and grow the list.
+        let mut children = Vec::with_capacity(columns);
+        for column in 0..columns {
+            let mut values = cells[column..].iter().step_by(columns).copied();
+            children.push(if !self.node(cells[column]).is_scalar() {
                 let values: Vec<usize> = values.collect();
-                self.grid(&values).map(Some)
-            })
-            .collect::<Option<_>>()?;
+                Some(self.grid(&values)?)
+            } else if values.all(|value| self.node(value).is_scalar()) {
+                None
+            } else {
+                return None;
+            });
+        }
         Some(Grid {
             names,
             cells,
