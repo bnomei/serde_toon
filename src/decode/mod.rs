@@ -4,7 +4,7 @@ mod scan;
 mod serde;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{BufRead, Read};
 
 use ::serde::de::DeserializeOwned;
@@ -652,7 +652,7 @@ impl Decoder {
                 }
                 return Err(Error::decode("field delimiter mismatch"));
             }
-            fields = Some(self.parse_field_entries(field_segment, delimiter)?);
+            fields = Some(self.parse_fields(field_segment, delimiter)?);
             rest = &rest[end + 1..];
         }
         if keyed && fields.is_none() {
@@ -690,9 +690,12 @@ impl Decoder {
         }))
     }
 
-    fn parse_field_entries(&self, input: &str, delimiter: char) -> Result<Vec<FieldEntry>> {
-        let mut result = Vec::new();
-        let mut names = HashMap::<SmolStr, ()>::new();
+    fn parse_fields(&self, input: &str, delimiter: char) -> Result<Fields> {
+        let mut fields = Fields {
+            row: Map::new(),
+            entries: Vec::new(),
+            leaves: 0,
+        };
         for token in split_top_level(input, delimiter)? {
             let token = trim_ascii(token);
             if token.is_empty() {
@@ -710,21 +713,22 @@ impl Decoder {
                 }
                 (
                     trim_ascii(&token[..start]),
-                    self.parse_field_entries(inner, delimiter)?,
+                    Some(self.parse_fields(inner, delimiter)?),
                 )
             } else {
-                (token, Vec::new())
+                (token, None)
             };
-            let key = self.parse_key_token(name)?;
-            if self.strict && names.insert(key.value.clone(), ()).is_some() {
+            let key = self.parse_key_token(name)?.value.to_string();
+            if fields.row.insert(key.clone(), Value::Null).is_some() && self.strict {
                 return Err(Error::decode("duplicate field name"));
             }
-            result.push(FieldEntry { key, children });
+            fields.leaves += children.as_ref().map_or(1, |children| children.leaves);
+            fields.entries.push(FieldEntry { key, children });
         }
-        if result.is_empty() {
+        if fields.entries.is_empty() {
             return Err(Error::decode("empty field name"));
         }
-        Ok(result)
+        Ok(fields)
     }
 
     fn build_line_owned(&self, line: &str, raw_start: usize) -> Result<Line<'static>> {
@@ -969,52 +973,64 @@ impl Decoder {
         Ok(())
     }
 
-    fn decode_tabular_cells(
+    fn decode_row(
         &self,
+        fields: &Fields,
         tokens: &TokenBuf<'_>,
         line: &Line<'_>,
         line_idx: usize,
-    ) -> Result<Vec<Value>> {
-        // A wide row can still fail on its first token. Grow beyond the inline width on demand.
-        let mut cells = Vec::with_capacity(tokens.len().min(tokens.inline_size()));
-        for token in tokens {
-            let value = if token.is_empty() {
-                Value::String(String::new())
-            } else if *token == "[]" {
-                Value::String("[]".into())
-            } else {
-                self.parse_value_token(token)
-                    .map_err(|err| self.attach_location_for_slice(line, line_idx, token, err))?
-            };
-            cells.push(value);
-        }
-        Ok(cells)
+    ) -> Result<Value> {
+        let mut cells = tokens.iter().map(|token| {
+            self.decode_cell(token)
+                .map_err(|err| self.attach_location_for_slice(line, line_idx, token, err))
+        });
+        let row = Self::fill_row(fields, &mut cells)?;
+        // Rows may be too long in non-strict mode, but every cell must be valid.
+        cells.try_for_each(|cell| cell.map(drop))?;
+        Ok(Value::Object(row))
     }
 
-    fn materialize_fields(
-        fields: &[FieldEntry],
-        cells: &mut std::vec::IntoIter<Value>,
-    ) -> Map<String, Value> {
-        let mut map = Map::new();
-        for field in fields {
-            let value = if field.children.is_empty() {
-                cells.next().map(|value| match value {
-                    // visit_string can observe capacity; keep the old clone for shortened escapes.
-                    Value::String(s) if s.capacity() > s.len() => Value::String(s.clone()),
-                    value => value,
-                })
-            } else {
-                Some(Value::Object(Self::materialize_fields(
-                    &field.children,
-                    cells,
-                )))
-            };
-            if let Some(value) = value {
-                // parse_field_entries rejects duplicate siblings in strict mode.
-                map.insert(field.key.value.to_string(), value);
+    fn decode_cell(&self, token: &str) -> Result<Value> {
+        Ok(match token {
+            "" => Value::String(String::new()),
+            "[]" => Value::String("[]".into()),
+            _ => match self.parse_value_token(token)? {
+                // visit_string can observe capacity; keep the old clone for shortened escapes.
+                Value::String(s) if s.capacity() > s.len() => Value::String(s.clone()),
+                value => value,
+            },
+        })
+    }
+
+    fn fill_row(
+        fields: &Fields,
+        cells: &mut impl ExactSizeIterator<Item = Result<Value>>,
+    ) -> Result<Map<String, Value>> {
+        let unique = fields.row.len() == fields.entries.len();
+        if unique && cells.len() >= fields.leaves {
+            let mut row = fields.row.clone();
+            for (value, field) in row.values_mut().zip(&fields.entries) {
+                if let Some(children) = &field.children {
+                    *value = Value::Object(Self::fill_row(children, cells)?);
+                } else if let Some(cell) = cells.next() {
+                    *value = cell?;
+                }
             }
+            return Ok(row);
         }
-        map
+        // Non-strict: missing cells leave their field out, and the last duplicate wins.
+        let mut row = Map::new();
+        for field in &fields.entries {
+            let value = if let Some(children) = &field.children {
+                Value::Object(Self::fill_row(children, cells)?)
+            } else if let Some(cell) = cells.next() {
+                cell?
+            } else {
+                continue;
+            };
+            row.insert(field.key.clone(), value);
+        }
+        Ok(row)
     }
 }
 
@@ -1028,13 +1044,22 @@ struct HeaderLine<'a> {
     len: usize,
     delimiter: char,
     keyed: bool,
-    fields: Option<Vec<FieldEntry>>,
+    fields: Option<Fields>,
     inline: Option<&'a str>,
 }
 
+/// The columns of a table.
+struct Fields {
+    /// A row without values. Rows are copies of it, so the names are hashed once.
+    row: Map<String, Value>,
+    entries: Vec<FieldEntry>,
+    /// Cells in a complete row.
+    leaves: usize,
+}
+
 struct FieldEntry {
-    key: KeyToken,
-    children: Vec<FieldEntry>,
+    key: String,
+    children: Option<Fields>,
 }
 
 struct ParsedArray {
@@ -1469,11 +1494,10 @@ impl Decoder {
         &self,
         stream: &mut LineStream<R>,
         base_level: usize,
-        fields: &[FieldEntry],
+        fields: &Fields,
         delimiter: char,
         expected_len: usize,
     ) -> Result<Map<String, Value>> {
-        let leaf_count = count_field_leaves(fields);
         let mut map = Map::new();
         let mut entries = 0;
         while let Some(line) = stream.next_line(self)? {
@@ -1534,7 +1558,7 @@ impl Decoder {
             } else {
                 self.split_delimited(cells, delimiter)?
             };
-            if self.strict && tokens.len() != leaf_count {
+            if self.strict && tokens.len() != fields.leaves {
                 return Err(self.attach_location_for_slice(
                     &line.line,
                     line.idx,
@@ -1542,9 +1566,8 @@ impl Decoder {
                     Error::decode("tabular row field count mismatch"),
                 ));
             }
-            let cells = self.decode_tabular_cells(&tokens, &line.line, line.idx)?;
-            let value = Self::materialize_fields(fields, &mut cells.into_iter());
-            self.insert_key_value(&mut map, key, Value::Object(value))?;
+            let value = self.decode_row(fields, &tokens, &line.line, line.idx)?;
+            self.insert_key_value(&mut map, key, value)?;
             entries += 1;
         }
         if self.strict && entries != expected_len {
@@ -1557,12 +1580,11 @@ impl Decoder {
         &self,
         stream: &mut LineStream<R>,
         base_level: usize,
-        fields: &[FieldEntry],
+        fields: &Fields,
         delimiter: char,
         _expected_len: usize,
     ) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
-        let leaf_count = count_field_leaves(fields);
         let mut row_level: Option<usize> = None;
         while let Some(line) = stream.next_line(self)? {
             if line.line.is_comment {
@@ -1636,7 +1658,7 @@ impl Decoder {
                 });
                 return Ok(rows);
             }
-            if tokens.len() != leaf_count && self.strict {
+            if tokens.len() != fields.leaves && self.strict {
                 return Err(self.attach_location_for_slice(
                     &line.line,
                     line.idx,
@@ -1644,9 +1666,7 @@ impl Decoder {
                     Error::decode("tabular row field count mismatch"),
                 ));
             }
-            let cells = self.decode_tabular_cells(&tokens, &line.line, line.idx)?;
-            let obj = Self::materialize_fields(fields, &mut cells.into_iter());
-            rows.push(Value::Object(obj));
+            rows.push(self.decode_row(fields, &tokens, &line.line, line.idx)?);
         }
         Ok(rows)
     }
@@ -1846,19 +1866,6 @@ impl Decoder {
         let map = self.parse_object_block_stream(stream, base_level, true)?;
         Ok(Value::Object(map))
     }
-}
-
-fn count_field_leaves(fields: &[FieldEntry]) -> usize {
-    fields
-        .iter()
-        .map(|field| {
-            if field.children.is_empty() {
-                1
-            } else {
-                count_field_leaves(&field.children)
-            }
-        })
-        .sum()
 }
 
 /// What the first structural character outside quotes makes of a line.
