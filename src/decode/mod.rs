@@ -48,7 +48,7 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         if is_value::<T>() && !has_private_key(&arena) {
-            return into_value(&mut arena, root, false).map(value_as);
+            return into_value(&mut arena, root, Numbers::Typed).map(value_as);
         }
         let mut de = self::serde::ArenaDeserializer::new(&arena, root);
         T::deserialize(&mut de).map_err(deserialize_failed)
@@ -58,19 +58,19 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
 }
 
 pub fn from_str_value(input: &str, options: &DecodeOptions) -> Result<Value> {
-    decode_value(input, options, false)
+    decode_value(input, options, Numbers::Plain)
 }
 
 /// Integral floats become integers, so `1.0` and `1` give the same value.
 pub(crate) fn from_str_canonical(input: &str, options: &DecodeOptions) -> Result<Value> {
-    decode_value(input, options, true)
+    decode_value(input, options, Numbers::Canonical)
 }
 
-fn decode_value(input: &str, options: &DecodeOptions, canonical: bool) -> Result<Value> {
+fn decode_value(input: &str, options: &DecodeOptions, numbers: Numbers) -> Result<Value> {
     let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
-        into_value(&mut arena, root, canonical)
+        into_value(&mut arena, root, numbers)
     })();
     pool::put_arena_parts(arena.into_parts());
     result
@@ -93,7 +93,7 @@ pub fn from_str_parallel<T: DeserializeOwned + Send>(
         let to_values = is_value::<T>() && !has_private_key(&arena);
         let decode = |children: &[usize]| -> Result<Vec<T>> {
             if to_values {
-                let values = array_to_values(&arena, &mut [], children, false)?;
+                let values = array_to_values(&arena, &mut [], children, Numbers::Typed)?;
                 return Ok(values.into_iter().map(value_as).collect());
             }
             children
@@ -218,9 +218,20 @@ pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
     result
 }
 
-fn into_value(arena: &mut ArenaView<'_>, root: usize, canonical: bool) -> Result<Value> {
+/// What a number becomes in a `Value`.
+#[derive(Clone, Copy, PartialEq)]
+enum Numbers {
+    /// What `Value::deserialize` makes of it, so `-0` is `-0.0`.
+    Typed,
+    /// The same, but `-0` is `0.0`.
+    Plain,
+    /// `1.0` and `1` are the same integer, and so are `-0` and `0`.
+    Canonical,
+}
+
+fn into_value(arena: &mut ArenaView<'_>, root: usize, numbers: Numbers) -> Result<Value> {
     let mut strings = std::mem::take(&mut arena.strings);
-    let value = arena_to_value(arena, &mut strings, root, canonical);
+    let value = arena_to_value(arena, &mut strings, root, numbers);
     arena.strings = strings;
     value
 }
@@ -231,7 +242,7 @@ fn arena_to_value(
     arena: &ArenaView<'_>,
     strings: &mut [StringRef],
     node_index: usize,
-    canonical: bool,
+    numbers: Numbers,
 ) -> Result<Value> {
     let node = &arena.nodes[node_index];
     match node.kind {
@@ -260,24 +271,24 @@ fn arena_to_value(
             if let NodeData::Number(value) = node.data {
                 return Ok(Value::Number(value.into()));
             }
-            arena
-                .node_text(node)
-                .and_then(number_value)
-                .map(|mut number| {
-                    if canonical {
-                        crate::canonicalize_number(&mut number);
-                    }
-                    Value::Number(number)
-                })
-                .ok_or_else(|| Error::decode("invalid number"))
+            let token = arena.node_text(node);
+            let number = match (token, numbers) {
+                (Some("-0"), Numbers::Plain) => serde_json::Number::from_f64(0.0),
+                _ => token.and_then(number_value),
+            };
+            let mut number = number.ok_or_else(|| Error::decode("invalid number"))?;
+            if numbers == Numbers::Canonical {
+                crate::canonicalize_number(&mut number);
+            }
+            Ok(Value::Number(number))
         }
         NodeKind::Array => {
-            array_to_values(arena, strings, arena.children(node), canonical).map(Value::Array)
+            array_to_values(arena, strings, arena.children(node), numbers).map(Value::Array)
         }
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);
             for pair in arena.pairs(node) {
-                let value = arena_to_value(arena, strings, pair.value, canonical)?;
+                let value = arena_to_value(arena, strings, pair.value, numbers)?;
                 map.insert(object_key(arena, pair)?.to_string(), value);
             }
             Ok(Value::Object(map))
@@ -321,7 +332,7 @@ fn array_to_values(
     arena: &ArenaView<'_>,
     strings: &mut [StringRef],
     children: &[usize],
-    canonical: bool,
+    numbers: Numbers,
 ) -> Result<Vec<Value>> {
     let mut items = Vec::with_capacity(children.len());
     let mut layout: Option<Map<String, Value>> = None;
@@ -329,7 +340,7 @@ fn array_to_values(
     for (index, &child) in children.iter().enumerate() {
         let row = &arena.nodes[child];
         if row.kind != NodeKind::Object {
-            items.push(arena_to_value(arena, strings, child, canonical)?);
+            items.push(arena_to_value(arena, strings, child, numbers)?);
             continue;
         }
         let pairs = arena.pairs(row);
@@ -339,13 +350,13 @@ fn array_to_values(
         previous = pairs;
         if !same_keys {
             layout = None;
-            items.push(arena_to_value(arena, strings, child, canonical)?);
+            items.push(arena_to_value(arena, strings, child, numbers)?);
             continue;
         }
         let mut map = match &layout {
             Some(layout) => copy_layout(layout),
             None if children.len() - index < MIN_LAYOUT_ROWS => {
-                items.push(arena_to_value(arena, strings, child, canonical)?);
+                items.push(arena_to_value(arena, strings, child, numbers)?);
                 continue;
             }
             None => {
@@ -357,10 +368,7 @@ fn array_to_values(
             }
         };
         for (value, pair) in map.values_mut().zip(pairs) {
-            fill(
-                value,
-                arena_to_value(arena, strings, pair.value, canonical)?,
-            );
+            fill(value, arena_to_value(arena, strings, pair.value, numbers)?);
         }
         items.push(Value::Object(map));
     }

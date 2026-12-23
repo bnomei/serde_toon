@@ -163,3 +163,14 @@ fn cells_and_inline_items_decode_like_fields() {
     let error = serde_toon::from_str::<Vec<i64>>("[1]: 9223372036854775808").unwrap_err();
     assert_eq!(error.message, "deserialize failed: invalid i64");
 }
+
+#[test]
+fn every_entry_point_keeps_its_own_negative_zero() {
+    let options = DecodeOptions::new();
+    let typed: Value = serde_toon::from_str("-0").unwrap();
+    assert_eq!(typed.to_string(), "-0.0");
+    let plain = serde_toon::decode::from_str_value("-0", &options).unwrap();
+    assert_eq!(plain.to_string(), "0.0");
+    let canonical = decode_to_value_with_options("-0", &options).unwrap();
+    assert_eq!(canonical.to_string(), "0");
+}
