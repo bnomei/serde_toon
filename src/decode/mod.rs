@@ -162,7 +162,7 @@ pub fn from_reader<T: DeserializeOwned, R: Read>(
 }
 
 pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
-    reader: R,
+    mut reader: R,
     options: &DecodeOptions,
 ) -> Result<T> {
     let mut decoder = Decoder::new(options);
@@ -170,7 +170,7 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
         // These maps are dropped soon, so even the first ones can have spare room.
         decoder.object_rooms = [7; OBJECT_LEVELS];
     }
-    let value = decoder.decode_reader_streaming(reader)?;
+    let value = decoder.decode_reader_streaming(&mut reader)?;
     if is_value::<T>() && !decoder.has_private_key.get() {
         // Deserializing a `Value` from a `Value` would rebuild every map.
         return Ok(value_as(value));
@@ -1134,10 +1134,10 @@ struct StreamLine {
     line: Line,
 }
 
-/// `BufRead::read_line` with a vectorized search.
-fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<usize> {
+/// `BufRead::read_line` with a vectorized search. Returns whether the reader has ended.
+fn read_line(reader: &mut dyn BufRead, line: &mut String) -> std::io::Result<bool> {
     let mut bytes = std::mem::take(line).into_bytes();
-    loop {
+    let at_end = loop {
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -1152,33 +1152,37 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<u
         bytes.extend_from_slice(&available[..used]);
         reader.consume(used);
         if end.is_some() || used == 0 {
-            break;
+            break used == 0;
         }
-    }
+    };
     *line = String::from_utf8(bytes).map_err(|_| {
         std::io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")
     })?;
-    Ok(line.len())
+    Ok(at_end)
 }
 
-struct LineStream<R: BufRead> {
-    reader: R,
+struct LineStream<'r> {
+    /// Not generic, or every caller would compile the decoder again.
+    reader: &'r mut dyn BufRead,
     /// The next line is read into this. Finished lines give their text back.
     buffer: String,
     /// Lines to return again, next one last. At most three wait at once.
     pending: SmallVec<[StreamLine; 3]>,
     line_idx: usize,
     offset: usize,
+    /// The reader has ended. Asking again costs a system call, or waits at a terminal.
+    at_end: bool,
 }
 
-impl<R: BufRead> LineStream<R> {
-    fn new(reader: R) -> Self {
+impl<'r> LineStream<'r> {
+    fn new(reader: &'r mut dyn BufRead) -> Self {
         Self {
             reader,
             buffer: String::new(),
             pending: SmallVec::new(),
             line_idx: 0,
             offset: 0,
+            at_end: false,
         }
     }
 
@@ -1194,11 +1198,14 @@ impl<R: BufRead> LineStream<R> {
         if let Some(line) = self.pending.pop() {
             return Ok(Some(line));
         }
+        if self.at_end {
+            return Ok(None);
+        }
         let mut text = std::mem::take(&mut self.buffer);
         text.clear();
-        let read = read_line(&mut self.reader, &mut text)
+        self.at_end = read_line(self.reader, &mut text)
             .map_err(|err| Error::decode_with_source(format!("read failed: {err}"), err))?;
-        if read == 0 {
+        if text.is_empty() {
             return Ok(None);
         }
         let raw_len = text.len();
@@ -1287,7 +1294,7 @@ impl<R: BufRead> LineStream<R> {
 }
 
 impl Decoder {
-    fn decode_reader_streaming<R: BufRead>(&mut self, reader: R) -> Result<Value> {
+    fn decode_reader_streaming(&mut self, reader: &mut dyn BufRead) -> Result<Value> {
         if self.indent_size == 0 {
             return Err(Error::decode("indent size must be greater than zero"));
         }
@@ -1394,9 +1401,9 @@ impl Decoder {
         })
     }
 
-    fn parse_object_block_stream<R: BufRead>(
+    fn parse_object_block_stream(
         &mut self,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         base_level: usize,
         reject_internal_blank: bool,
     ) -> Result<Map<String, Value>> {
@@ -1513,10 +1520,10 @@ impl Decoder {
         Ok(map)
     }
 
-    fn parse_array_from_header_stream<R: BufRead>(
+    fn parse_array_from_header_stream(
         &mut self,
         header: &mut HeaderLine<'_>,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         base_level: usize,
     ) -> Result<ParsedArray> {
         self.header_depths.push(base_level);
@@ -1594,7 +1601,7 @@ impl Decoder {
         }
     }
 
-    fn check_leading_blank<R: BufRead>(&self, stream: &mut LineStream<R>) -> Result<()> {
+    fn check_leading_blank(&self, stream: &mut LineStream<'_>) -> Result<()> {
         // Entering a nested header already started every ancestor's payload.
         // Its leading blanks are therefore internal blanks in those spans.
         if self.strict && self.header_depths.len() > 1 {
@@ -1613,9 +1620,9 @@ impl Decoder {
 
     /// Not inlined, because arrays nest and every level would keep the stack for the cells.
     #[inline(never)]
-    fn parse_keyed_block_stream<R: BufRead>(
+    fn parse_keyed_block_stream(
         &self,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         base_level: usize,
         fields: &mut Fields,
         delimiter: char,
@@ -1702,9 +1709,9 @@ impl Decoder {
         Ok(map)
     }
 
-    fn parse_tabular_block_stream<R: BufRead>(
+    fn parse_tabular_block_stream(
         &self,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         base_level: usize,
         fields: &mut Fields,
         delimiter: char,
@@ -1795,9 +1802,9 @@ impl Decoder {
         Ok(rows)
     }
 
-    fn parse_list_block_stream<R: BufRead>(
+    fn parse_list_block_stream(
         &mut self,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         item_level: usize,
         expected_len: usize,
     ) -> Result<Vec<Value>> {
@@ -1859,10 +1866,10 @@ impl Decoder {
         Ok(items)
     }
 
-    fn parse_list_item_stream<R: BufRead>(
+    fn parse_list_item_stream(
         &mut self,
         mut line: StreamLine,
-        stream: &mut LineStream<R>,
+        stream: &mut LineStream<'_>,
         item_level: usize,
     ) -> Result<Value> {
         let (line_meta, line_idx) = (&line.line, line.idx);
