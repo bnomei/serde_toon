@@ -15,7 +15,7 @@ use memchr::{memchr, memchr2, memchr3, memchr_iter};
 use serde_json::{Map, Value};
 use smallvec::SmallVec;
 
-use crate::arena::{ArenaView, NodeData, NodeKind, Pair};
+use crate::arena::{ArenaView, NodeData, NodeKind, Pair, StringRef};
 use crate::{DecodeOptions, Error, Indent, Location, Result};
 
 #[cfg(feature = "parallel")]
@@ -38,7 +38,7 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         if is_value::<T>() && !has_private_key(&arena) {
-            return arena_to_value(&arena, root).map(value_as);
+            return into_value(&mut arena, root).map(value_as);
         }
         let mut de = self::serde::ArenaDeserializer::new(&arena, root);
         T::deserialize(&mut de).map_err(deserialize_failed)
@@ -51,7 +51,7 @@ pub fn from_str_value(input: &str, options: &DecodeOptions) -> Result<Value> {
     let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
-        arena_to_value(&arena, root)
+        into_value(&mut arena, root)
     })();
     pool::put_arena_parts(arena.into_parts());
     result
@@ -74,7 +74,7 @@ pub fn from_str_parallel<T: DeserializeOwned + Send>(
         let to_values = is_value::<T>() && !has_private_key(&arena);
         let decode = |children: &[usize]| -> Result<Vec<T>> {
             if to_values {
-                let values = array_to_values(&arena, children)?;
+                let values = array_to_values(&arena, &mut [], children)?;
                 return Ok(values.into_iter().map(value_as).collect());
             }
             children
@@ -195,7 +195,20 @@ pub fn validate_str(input: &str, options: &DecodeOptions) -> Result<()> {
     result
 }
 
-fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
+fn into_value(arena: &mut ArenaView<'_>, root: usize) -> Result<Value> {
+    let mut strings = std::mem::take(&mut arena.strings);
+    let value = arena_to_value(arena, &mut strings, root);
+    arena.strings = strings;
+    value
+}
+
+/// Moves unescaped text out of `strings`, the arena's own list. The list is empty when
+/// threads share the arena, and then text is copied.
+fn arena_to_value(
+    arena: &ArenaView<'_>,
+    strings: &mut [StringRef],
+    node_index: usize,
+) -> Result<Value> {
     let node = &arena.nodes[node_index];
     match node.kind {
         NodeKind::Null => Ok(Value::Null),
@@ -204,10 +217,19 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
             _ => Err(Error::decode("invalid bool payload")),
         },
         NodeKind::String => match node.data {
-            NodeData::String(index) => arena
-                .get_str(index)
-                .map(|value| Value::String(value.to_string()))
-                .ok_or_else(|| Error::decode("invalid string span")),
+            NodeData::String(index) => match strings.get_mut(index) {
+                Some(StringRef::Owned(value)) => {
+                    let mut value = std::mem::take(value);
+                    value.shrink_to_fit();
+                    Some(value)
+                }
+                Some(StringRef::Span(span)) => {
+                    arena.input.get(span.start..span.end).map(str::to_string)
+                }
+                None => arena.get_str(index).map(str::to_string),
+            }
+            .map(Value::String)
+            .ok_or_else(|| Error::decode("invalid string span")),
             _ => Err(Error::decode("invalid string payload")),
         },
         NodeKind::Number => match node.data {
@@ -221,11 +243,11 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
             }
             _ => Err(Error::decode("invalid number payload")),
         },
-        NodeKind::Array => array_to_values(arena, arena.children(node)).map(Value::Array),
+        NodeKind::Array => array_to_values(arena, strings, arena.children(node)).map(Value::Array),
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);
             for pair in arena.pairs(node) {
-                let value = arena_to_value(arena, pair.value)?;
+                let value = arena_to_value(arena, strings, pair.value)?;
                 map.insert(object_key(arena, pair)?.to_string(), value);
             }
             Ok(Value::Object(map))
@@ -257,14 +279,18 @@ fn number_value(token: &str) -> Option<serde_json::Number> {
         .and_then(serde_json::Number::from_f64)
 }
 
-fn array_to_values(arena: &ArenaView<'_>, children: &[usize]) -> Result<Vec<Value>> {
+fn array_to_values(
+    arena: &ArenaView<'_>,
+    strings: &mut [StringRef],
+    children: &[usize],
+) -> Result<Vec<Value>> {
     let mut items = Vec::with_capacity(children.len());
     let mut layout: Option<Map<String, Value>> = None;
     let mut previous: &[Pair] = &[];
     for (index, &child) in children.iter().enumerate() {
         let row = &arena.nodes[child];
         if row.kind != NodeKind::Object {
-            items.push(arena_to_value(arena, child)?);
+            items.push(arena_to_value(arena, strings, child)?);
             continue;
         }
         let pairs = arena.pairs(row);
@@ -274,13 +300,13 @@ fn array_to_values(arena: &ArenaView<'_>, children: &[usize]) -> Result<Vec<Valu
         previous = pairs;
         if !same_keys {
             layout = None;
-            items.push(arena_to_value(arena, child)?);
+            items.push(arena_to_value(arena, strings, child)?);
             continue;
         }
         let mut map = match &layout {
             Some(layout) => copy_layout(layout),
             None if children.len() - index < MIN_LAYOUT_ROWS => {
-                items.push(arena_to_value(arena, child)?);
+                items.push(arena_to_value(arena, strings, child)?);
                 continue;
             }
             None => {
@@ -292,7 +318,7 @@ fn array_to_values(arena: &ArenaView<'_>, children: &[usize]) -> Result<Vec<Valu
             }
         };
         for (value, pair) in map.values_mut().zip(pairs) {
-            *value = arena_to_value(arena, pair.value)?;
+            *value = arena_to_value(arena, strings, pair.value)?;
         }
         items.push(Value::Object(map));
     }
