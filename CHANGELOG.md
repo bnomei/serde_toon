@@ -7,9 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+The library and CLI still target the TOON 4.1 Working Draft. See the [release benchmarks](README.md#benchmarks) for timings against 0.3.0 and the official Rust implementation.
+
+### Changed
+
+- Encode Serde values and JSON text into a compact document that shares repeated keys. `to_writer` still collects the document before writing it in chunks.
+- Reuse row layouts and buffers when decoding tables. The streaming decoder reads until the first EOF and still builds the complete decoded value.
+- With `parallel` enabled, encoding runs sequentially. `from_str_parallel` reserves Rayon workers for large arrays and preserves input order.
+- The [CLI](cli/README.md) now recognizes TOON root arrays in files such as `rows.txt`, including tabular headers and inline lists.
+
 ### Fixed
 
-- `from_str`, `from_slice`, `from_reader` and `from_str_parallel` decode derived enums. They rejected every externally tagged variant, while `from_reader_streaming` accepted them.
+- `from_str`, `from_slice`, `from_reader` and `from_str_parallel` now decode externally tagged Serde enums, including unit, newtype, tuple and struct variants.
+- Avoid repeatedly scanning runs of blank lines inside nested documents.
 
 ## [0.3.0] - 2026-12-11
 

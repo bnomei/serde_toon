@@ -1,7 +1,7 @@
 # toon CLI
 
 Command-line interface for encoding JSON to TOON and decoding TOON back to JSON.
-Version 0.3.0 targets the TOON 4.1 Working Draft. See the
+Version 0.4.0 targets the TOON 4.1 Working Draft. See the
 [release notes and migration guide](../CHANGELOG.md#020---2026-09-28) before upgrading from 0.1.x.
 
 ## Install
@@ -30,7 +30,10 @@ cargo run -p serde_toon_format_cli -- <input> [options]
 toon <input> [options]
 ```
 
-Input is optional; omit it or pass `-` to read from stdin.
+Omit the input or pass `-` to read JSON from stdin. Use `--decode` for TOON on stdin.
+The CLI encodes `.json` files and decodes `.toon` files. For other filenames it
+checks the contents, including root arrays such as `[2]: red,blue` and tables
+such as `[2]{id,name}:`. Use `--encode` or `--decode` for ambiguous input.
 
 ## Options
 
@@ -45,5 +48,6 @@ Input is optional; omit it or pass `-` to read from stdin.
 ## Buffered IO
 
 - Encode: buffers JSON input in memory before encoding.
-- Decode: streams TOON input through the library's streaming decoder, without preprocessing that changes the document.
+- Decode: reads TOON line by line and builds the decoded value in memory.
+- Auto-detection: buffers the entire file so the CLI can try the other format if parsing fails.
 - Stats: `--stats` buffers the full TOON output to compute token estimates.

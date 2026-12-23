@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+- Detect TOON root arrays in files without a recognized extension. For example, `toon rows.txt` now decodes a table starting with `[3]{id,name}:` without `--decode`.
+- Use the 0.4.0 codec to encode JSON text directly and buffer JSON writes when decoding. Stdin still defaults to JSON.
+
 ## [0.3.0] - 2026-12-11
 
 - Use the 0.3.0 codec and avoid redundant key scans when detecting JSON or TOON. Commands, flags, and the TOON 4.1 format stay the same.

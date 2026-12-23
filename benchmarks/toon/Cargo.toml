@@ -8,7 +8,7 @@ publish = false
 criterion = "0.8.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-previous = { package = "serde_toon_format", version = "=0.2.0" }
+previous = { package = "serde_toon_format", version = "=0.3.0" }
 current = { package = "serde_toon_format", path = "../.." }
 toon-format = { version = "=0.7.0", default-features = false }
 

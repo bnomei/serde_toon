@@ -6,7 +6,7 @@ Encode Rust values as [TOON](https://toonformat.dev) and decode TOON directly in
 
 ```toml
 [dependencies]
-serde_toon_format = "0.3" # import as serde_toon
+serde_toon_format = "0.4" # import as serde_toon
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -38,16 +38,16 @@ See the [API docs](https://docs.rs/serde_toon_format), [CLI usage](cli/README.md
 
 ## Benchmarks
 
-On the 100-repository table, 0.3.0 encoded **35–58% more documents per second than 0.2.0** across two runs with opposite implementation orders (26–37% less time per document). On the nested Peanuts Universe fixture, encoding a `serde_json::Value` took 27–28% less time. These gains are specific to those workloads.
+On the 100-repository table, 0.4.0 took **85–86% less time to encode and 39–40% less time to decode** than 0.3.0. On the nested Peanuts Universe fixture, encoding a `serde_json::Value` took 83–85% less time and decoding took 33–35% less time. The ranges cover two runs with opposite implementation orders.
 
 First run, median microseconds per document (lower is better):
 
-| Workload | `serde_toon_format` 0.2.0 | `serde_toon_format` 0.3.0 | Official [`toon-format` 0.7.0](https://github.com/toon-format/toon-rust) |
+| Workload | `serde_toon_format` 0.3.0 | `serde_toon_format` 0.4.0 | Official [`toon-format` 0.7.0](https://github.com/toon-format/toon-rust) |
 | --- | ---: | ---: | ---: |
-| GitHub repositories · typed encode | 315.7 | 234.3 | 692.1 |
-| GitHub repositories · typed decode | 109.0 | 98.6 | 429.1 |
-| Peanuts Universe · `Value` encode | 43.3 | 31.6 | 78.0 |
-| Peanuts Universe · `Value` decode | 45.3 | 34.2 | 57.1 |
+| GitHub repositories · typed encode | 206.7 | 29.7 | 705.3 |
+| GitHub repositories · typed decode | 98.7 | 59.9 | 432.8 |
+| Peanuts Universe · `Value` encode | 31.8 | 4.7 | 78.4 |
+| Peanuts Universe · `Value` decode | 35.2 | 22.9 | 58.6 |
 
 All three ran in one release binary with shared dependency versions and default codec options. The [harness](benchmarks/toon/benches/comparison.rs) checks every decoder against the same unmodified TOON and paired JSON, and checks each encoder by round trip. These inputs work under both spec versions: 4.1 here and 4.4 in the official crate.
 
