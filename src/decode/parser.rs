@@ -1679,7 +1679,12 @@ fn matching_brace(input: &str) -> Option<usize> {
 }
 
 fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
-    let mut result = Vec::with_capacity(input.matches(delimiter).count() + 1);
+    // The delimiters of nested fields belong to deeper calls. Counting them here would make
+    // room for them at every level.
+    let mut result = Vec::new();
+    if !input.contains('{') {
+        result.reserve(input.matches(delimiter).count() + 1);
+    }
     let mut start = 0;
     let mut depth = 0usize;
     let mut quoted = false;

@@ -30,6 +30,9 @@ const PARALLEL_MIN_VALUES: usize = 32 * 1024;
 #[cfg(feature = "parallel")]
 const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 
+/// Room is made for this many items before they are read, or fewer if the header says so.
+const MAX_EXPECTED_ITEMS: usize = 64;
+
 /// Shorter text is copied into a `Value` instead of moved, because shrinking it would cost
 /// more.
 const MIN_MOVED_TEXT: usize = 1024;
@@ -720,12 +723,13 @@ impl Decoder {
     }
 
     fn parse_fields(&self, input: &str, delimiter: char) -> Result<Fields> {
+        let tokens = split_top_level(input, delimiter)?;
         let mut fields = Fields {
-            row: Map::new(),
-            entries: Vec::new(),
+            row: Map::with_capacity(tokens.len()),
+            entries: Vec::with_capacity(tokens.len()),
             leaves: 0,
         };
-        for token in split_top_level(input, delimiter)? {
+        for token in tokens {
             let token = trim_ascii(token);
             if token.is_empty() {
                 return Err(Error::decode("empty field name"));
@@ -1000,6 +1004,10 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut String) -> std::io::Result<u
         };
         let end = memchr(b'\n', available);
         let used = end.map_or(available.len(), |at| at + 1);
+        if bytes.is_empty() && bytes.capacity() < used {
+            // Growing the old buffer could wait for the thread that allocated it.
+            bytes = Vec::with_capacity(used.max(2 * bytes.capacity()));
+        }
         bytes.extend_from_slice(&available[..used]);
         reader.consume(used);
         if end.is_some() || used == 0 {
@@ -1422,6 +1430,16 @@ impl Decoder {
         result
     }
 
+    /// How many items to make room for. Only strict mode rejects a document with fewer items
+    /// than declared; otherwise every short array would keep the unused room.
+    fn expected_items(&self, declared: usize) -> usize {
+        if self.strict {
+            declared.min(MAX_EXPECTED_ITEMS)
+        } else {
+            0
+        }
+    }
+
     fn check_leading_blank<R: BufRead>(&self, stream: &mut LineStream<R>) -> Result<()> {
         // Entering a nested header already started every ancestor's payload.
         // Its leading blanks are therefore internal blanks in those spans.
@@ -1533,9 +1551,9 @@ impl Decoder {
         base_level: usize,
         fields: &Fields,
         delimiter: char,
-        _expected_len: usize,
+        expected_len: usize,
     ) -> Result<Vec<Value>> {
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.expected_items(expected_len));
         let mut row_level: Option<usize> = None;
         while let Some(line) = stream.next_line(self)? {
             if line.line.is_comment {
@@ -1623,9 +1641,9 @@ impl Decoder {
         &mut self,
         stream: &mut LineStream<R>,
         item_level: usize,
-        _expected_len: usize,
+        expected_len: usize,
     ) -> Result<Vec<Value>> {
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(self.expected_items(expected_len));
         while let Some(mut line) = stream.next_line(self)? {
             if line.line.is_comment {
                 continue;
@@ -1945,7 +1963,12 @@ fn matching_brace(input: &str) -> Option<usize> {
 }
 
 fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
+    // The delimiters of nested fields belong to deeper calls. Counting them here would make
+    // room for them at every level.
     let mut result = Vec::new();
+    if !input.contains('{') {
+        result.reserve(input.matches(delimiter).count() + 1);
+    }
     let mut start = 0;
     let mut depth = 0usize;
     let mut quoted = false;
