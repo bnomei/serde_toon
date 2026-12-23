@@ -33,3 +33,22 @@ fn from_reader_matches_from_str_output() {
             .expect("from_str_with_options");
     assert_eq!(from_reader, from_str);
 }
+
+#[test]
+fn list_item_that_repeats_its_first_array_field() {
+    let input = "[1]:\n  - tags[2]: a,b\n    id: 1\n    tags: last\n";
+    let decode = |strict: bool| {
+        let options = serde_toon::DecodeOptions::new().with_strict(strict);
+        [
+            serde_toon::from_str_with_options::<serde_json::Value>(input, &options),
+            serde_toon::from_reader_streaming_with_options(input.as_bytes(), &options),
+        ]
+    };
+    for result in decode(true) {
+        let message = result.unwrap_err().message;
+        assert!(message.starts_with("duplicate"), "{message}");
+    }
+    for result in decode(false) {
+        assert_eq!(result.unwrap().to_string(), r#"[{"tags":"last","id":1}]"#);
+    }
+}

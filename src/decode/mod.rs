@@ -865,27 +865,6 @@ impl Decoder {
         Ok(())
     }
 
-    fn merge_objects_owned(
-        &self,
-        target: &mut Map<String, Value>,
-        source: Map<String, Value>,
-    ) -> Result<()> {
-        for (key, value) in source {
-            match target.get_mut(&key) {
-                None => {
-                    target.insert(key, value);
-                }
-                Some(existing) => {
-                    if self.strict {
-                        return Err(Error::decode("duplicate object key"));
-                    }
-                    *existing = value;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn decode_row(
         &self,
         fields: &Fields,
@@ -1769,19 +1748,18 @@ impl Decoder {
                 .map_err(|err| {
                     self.attach_location_for_slice(line_meta, line_idx, item_content, err)
                 })?;
-            let mut map = Map::new();
-            self.insert_key_value(&mut map, key, parsed.value)
-                .map_err(|err| {
-                    self.attach_location_for_slice(line_meta, line_idx, item_content, err)
-                })?;
-            let extra = self
+            let mut map = self
                 .parse_object_block_stream(stream, item_level + 1, true)
                 .map_err(|err| {
                     self.attach_location_for_slice(line_meta, line_idx, item_content, err)
                 })?;
-            self.merge_objects_owned(&mut map, extra).map_err(|err| {
-                self.attach_location_for_slice(line_meta, line_idx, item_content, err)
-            })?;
+            // The first key comes first, but the last of two values counts.
+            let later = map.shift_remove(&key);
+            if later.is_some() && self.strict {
+                let err = Error::decode("duplicate object key");
+                return Err(self.attach_location_for_slice(line_meta, line_idx, item_content, err));
+            }
+            map.shift_insert(0, key, later.unwrap_or(parsed.value));
             return Ok(Value::Object(map));
         }
 
