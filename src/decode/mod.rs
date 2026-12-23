@@ -219,8 +219,7 @@ impl Decoder {
                 return Ok(Value::Object(map));
             }
         }
-        if let Some((key, value)) = self
-            .split_key_value(line)
+        if let Some((key, value)) = split_key_value(line)
             .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, line, err))?
         {
             let mut map = Map::new();
@@ -512,40 +511,8 @@ impl Decoder {
         Ok(out)
     }
 
-    fn split_key_value<'a>(&self, line: &'a str) -> Result<Option<(&'a str, &'a str)>> {
-        let mut in_quotes = false;
-        let mut escape = false;
-        for (idx, byte) in line.as_bytes().iter().enumerate() {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if in_quotes {
-                if *byte == b'\\' {
-                    escape = true;
-                    continue;
-                }
-                if *byte == b'"' {
-                    in_quotes = false;
-                }
-                continue;
-            }
-            if *byte == b'"' {
-                in_quotes = true;
-                continue;
-            }
-            if *byte == b':' {
-                return Ok(Some((&line[..idx], &line[idx + 1..])));
-            }
-        }
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        Ok(None)
-    }
-
     fn parse_array_header<'a>(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
-        let Some(bracket_start) = header_bracket(line)? else {
+        let Structure::Bracket(bracket_start) = Structure::of(line)? else {
             return Ok(None);
         };
         let bracket_end = match line[bracket_start + 1..].find(']') {
@@ -1330,8 +1297,7 @@ impl Decoder {
                 continue;
             }
 
-            if let Some((key, value)) = self
-                .split_key_value(content)
+            if let Some((key, value)) = split_key_value(content)
                 .map_err(|err| self.attach_location_for_slice(&line.line, line.idx, content, err))?
             {
                 let key = self.parse_key_token(trim_ascii(key)).map_err(|err| {
@@ -1508,7 +1474,7 @@ impl Decoder {
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            let Some((key, cells)) = self.split_key_value(content)? else {
+            let Some((key, cells)) = split_key_value(content)? else {
                 if self.strict {
                     return Err(self.attach_location_for_slice(
                         &line.line,
@@ -1782,8 +1748,7 @@ impl Decoder {
             return Ok(Value::Object(map));
         }
 
-        if self
-            .split_key_value(item_content)
+        if split_key_value(item_content)
             .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, item_content, err))?
             .is_some()
         {
@@ -1854,51 +1819,63 @@ fn count_field_leaves(fields: &[FieldEntry]) -> usize {
         .sum()
 }
 
-#[inline(always)]
-fn header_bracket(line: &str) -> Result<Option<usize>> {
+/// What the first structural character outside quotes makes of a line.
+enum Structure {
+    /// `[` may start an array header.
+    Bracket(usize),
+    /// `:` ends a key.
+    Colon(usize),
+    Plain,
+}
+
+impl Structure {
+    fn of(line: &str) -> Result<Self> {
+        Ok(match find_unquoted(line, b'[', b':')? {
+            Some(at) if line.as_bytes()[at] == b'[' => Structure::Bracket(at),
+            Some(at) => Structure::Colon(at),
+            None => Structure::Plain,
+        })
+    }
+}
+
+/// Splits a line at its first colon outside quotes.
+fn split_key_value(line: &str) -> Result<Option<(&str, &str)>> {
+    let colon = find_unquoted(line, b':', b':')?;
+    Ok(colon.map(|at| (&line[..at], &line[at + 1..])))
+}
+
+/// Finds the first `a` or `b` outside quotes.
+fn find_unquoted(line: &str, a: u8, b: u8) -> Result<Option<usize>> {
+    /// Keys are short, so check this many bytes before starting a vector search.
+    const SHORT: usize = 16;
     let bytes = line.as_bytes();
-    if bytes.len() >= 32 {
-        let Some(first) = memchr3(b'[', b':', b'"', bytes) else {
+    let mut at = 0;
+    loop {
+        let rest = &bytes[at..];
+        let wanted = |byte: &u8| *byte == a || *byte == b || *byte == b'"';
+        let Some(offset) = rest.iter().take(SHORT).position(wanted).or_else(|| {
+            let rest = rest.get(SHORT..)?;
+            memchr3(a, b, b'"', rest).map(|offset| SHORT + offset)
+        }) else {
             return Ok(None);
         };
-        match bytes[first] {
-            b'[' => return Ok(Some(first)),
-            b':' => return Ok(None),
-            _ => {} // Quoted delimiters need the escape-aware scan below.
+        at += offset;
+        if bytes[at] != b'"' {
+            return Ok(Some(at));
         }
+        at = skip_quoted(bytes, at + 1).ok_or_else(|| Error::decode("unterminated string"))?;
     }
-    let mut in_quotes = false;
-    let mut escape = false;
-    for (idx, ch) in line.char_indices() {
-        if escape {
-            escape = false;
-            continue;
+}
+
+/// Returns the position after the quote that ends the string `at` lies in.
+fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        at += memchr2(b'"', b'\\', bytes.get(at..)?)?;
+        if bytes[at] == b'"' {
+            return Some(at + 1);
         }
-        if in_quotes {
-            if ch == '\\' {
-                escape = true;
-                continue;
-            }
-            if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = true;
-            continue;
-        }
-        if ch == '[' {
-            return Ok(Some(idx));
-        }
-        if ch == ':' {
-            return Ok(None);
-        }
+        at += 2;
     }
-    if in_quotes {
-        return Err(Error::decode("unterminated string"));
-    }
-    Ok(None)
 }
 
 fn first_unquoted(input: &str, needle: u8) -> Option<usize> {

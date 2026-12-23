@@ -10,9 +10,13 @@ use crate::error::Location;
 use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::scan::{scan_lines, ScanLine, ScanResult};
-use super::{number_syntax, trim_ascii, NumberSyntax};
+use super::{number_syntax, split_key_value, trim_ascii, NumberSyntax, Structure};
 
 type TokenBuf<'a> = SmallVec<[&'a str; 16]>;
+
+/// Up to this many distinct keys, comparing is cheaper than building a hash index.
+const LINEAR_KEYS: usize = 8;
+
 pub fn parse_into<'a>(arena: &mut ArenaView<'a>, options: &DecodeOptions) -> Result<usize> {
     let mut parser = ArenaParser::new(arena, options, false);
     parser.parse_document()
@@ -30,7 +34,11 @@ struct ArenaParser<'a, 'b> {
     arena: &'b mut ArenaView<'a>,
     indent_size: usize,
     strict: bool,
+    /// Ids by key, once there are more than `LINEAR_KEYS`.
     key_lookup: HashMap<SmolStr, usize>,
+    /// The key that last followed each key, and the last key seen.
+    next_keys: Vec<usize>,
+    last_key: usize,
     null_node: Option<usize>,
     empty_string_node: Option<usize>,
     validate: bool,
@@ -46,6 +54,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             indent_size,
             strict: options.strict,
             key_lookup: HashMap::new(),
+            next_keys: Vec::new(),
+            last_key: 0,
             null_node: None,
             empty_string_node: None,
             validate,
@@ -165,9 +175,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             }
         }
 
-        if let Some((key, value)) = self
-            .split_key_value(line)
-            .map_err(|err| self.attach_location_for_slice(scan, line, err))?
+        if let Some((key, value)) =
+            split_key_value(line).map_err(|err| self.attach_location_for_slice(scan, line, err))?
         {
             let key = self
                 .parse_key_token(trim_ascii(key))
@@ -382,7 +391,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            let Some((key, cells)) = self.split_key_value(content)? else {
+            let Some((key, cells)) = split_key_value(content)? else {
                 if self.strict {
                     return Err(self.attach_location_for_slice(
                         scan,
@@ -673,13 +682,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             return Ok((self.push_array(&[]), idx));
         }
 
-        let header = match self.parse_array_header(item_content) {
-            Ok(header) => header,
-            Err(err) => {
-                return Err(self.attach_location_for_slice(scan, item_content, err));
-            }
-        };
-        if let Some(header) = header {
+        let content = self
+            .parse_line(item_content)
+            .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?;
+        if let LineContent::Header(header) = content {
             if header.key.is_none() {
                 if header.fields.is_some() {
                     return Err(self.attach_location_for_slice(
@@ -728,13 +734,9 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             return Ok((obj_node, next_idx));
         }
 
-        if self
-            .split_key_value(item_content)
-            .map_err(|err| self.attach_location_for_slice(scan, item_content, err))?
-            .is_some()
-        {
+        if let LineContent::Field(key, value) = content {
             return self
-                .parse_object_item_from_line(item_content, scan, idx, item_level)
+                .parse_object_item_from_line((key, value), item_content, scan, idx, item_level)
                 .map_err(|err| self.attach_location_for_slice(scan, item_content, err));
         }
 
@@ -746,40 +748,51 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
 
     fn parse_object_item_from_line(
         &mut self,
+        first_field: (&'a str, &'a str),
         first_content: &'a str,
         scan: &ScanResult,
-        mut idx: usize,
+        idx: usize,
         item_level: usize,
     ) -> Result<(usize, usize)> {
         let base_level = item_level + 1;
         let mut pairs = Vec::new();
+        let (key, value, idx) =
+            self.parse_field(first_field, first_content, scan, idx, base_level)?;
+        pairs.push(Pair { key, value });
         let mut pair_index = None;
-        if let Some((key, value)) = self
-            .split_key_value(first_content)
-            .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?
-        {
-            let key_id = self
-                .parse_object_key_id(key)
-                .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
-            if trim_ascii(value).is_empty() {
-                let (nested, next_idx) = self
-                    .parse_object_block(scan, idx, base_level + 1)
-                    .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?;
-                insert_pair(&mut pairs, &mut pair_index, key_id, nested, self.strict)?;
-                idx = next_idx;
-            } else {
-                let value_trimmed = trim_ascii(value);
-                let value_id = self
-                    .parse_value_token(value)
-                    .map_err(|err| self.attach_location_for_slice(scan, value_trimmed, err))?;
-                insert_pair(&mut pairs, &mut pair_index, key_id, value_id, self.strict)?;
-            }
-        }
         let next_idx = self
             .parse_object_block_into(scan, idx, base_level, &mut pairs, &mut pair_index, true)
             .map_err(|err| self.attach_location_for_slice(scan, first_content, err))?;
         let obj_node = self.push_object(&pairs);
         Ok((obj_node, next_idx))
+    }
+
+    /// Parses `key: value`, or `key:` and the object below it, which starts at `idx`.
+    /// Returns the key, the value, and the line after them.
+    // Inlined so that nested objects take one stack frame less per level.
+    #[inline(always)]
+    fn parse_field(
+        &mut self,
+        (key, value): (&'a str, &'a str),
+        content: &'a str,
+        scan: &ScanResult,
+        idx: usize,
+        level: usize,
+    ) -> Result<(usize, usize, usize)> {
+        let key_id = self
+            .parse_object_key_id(key)
+            .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
+        let value = trim_ascii(value);
+        if value.is_empty() {
+            let (nested, next_idx) = self
+                .parse_object_block(scan, idx, level + 1)
+                .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
+            return Ok((key_id, nested, next_idx));
+        }
+        let value_id = self
+            .parse_value_token_trimmed(value)
+            .map_err(|err| self.attach_location_for_slice(scan, value, err))?;
+        Ok((key_id, value_id, idx))
     }
 
     fn parse_object_block(
@@ -853,58 +866,39 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
 
-            let header = match self.parse_array_header(content) {
-                Ok(header) => header,
-                Err(err) => {
-                    return Err(self.attach_location_for_slice(scan, content, err));
+            let parsed = self
+                .parse_line(content)
+                .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
+            match parsed {
+                LineContent::Header(header) => {
+                    let key = header.key.as_ref().ok_or_else(|| {
+                        self.attach_location_for_slice(
+                            scan,
+                            content,
+                            Error::decode("array header missing key in object context"),
+                        )
+                    })?;
+                    let parsed = self
+                        .parse_array_from_header(&header, scan, idx + 1, base_level)
+                        .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
+                    let key_id = self.intern_key(&key.value);
+                    insert_pair(pairs, pair_index, key_id, parsed.node_id, self.strict)?;
+                    idx = parsed.next_idx;
                 }
-            };
-            if let Some(header) = header {
-                let key = header.key.as_ref().ok_or_else(|| {
-                    self.attach_location_for_slice(
+                LineContent::Field(key, value) => {
+                    let (key_id, value_id, next_idx) =
+                        self.parse_field((key, value), content, scan, idx + 1, base_level)?;
+                    insert_pair(pairs, pair_index, key_id, value_id, self.strict)?;
+                    idx = next_idx;
+                }
+                LineContent::Other => {
+                    return Err(self.attach_location_for_slice(
                         scan,
                         content,
-                        Error::decode("array header missing key in object context"),
-                    )
-                })?;
-                let parsed = self
-                    .parse_array_from_header(&header, scan, idx + 1, base_level)
-                    .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
-                let key_id = self.intern_key(&key.value);
-                insert_pair(pairs, pair_index, key_id, parsed.node_id, self.strict)?;
-                idx = parsed.next_idx;
-                continue;
-            }
-
-            if let Some((key, value)) = self
-                .split_key_value(content)
-                .map_err(|err| self.attach_location_for_slice(scan, content, err))?
-            {
-                let key_id = self
-                    .parse_object_key_id(key)
-                    .map_err(|err| self.attach_location_for_slice(scan, key, err))?;
-                if trim_ascii(value).is_empty() {
-                    let (nested, next_idx) = self
-                        .parse_object_block(scan, idx + 1, base_level + 1)
-                        .map_err(|err| self.attach_location_for_slice(scan, content, err))?;
-                    insert_pair(pairs, pair_index, key_id, nested, self.strict)?;
-                    idx = next_idx;
-                } else {
-                    let value_trimmed = trim_ascii(value);
-                    let value_id = self
-                        .parse_value_token(value)
-                        .map_err(|err| self.attach_location_for_slice(scan, value_trimmed, err))?;
-                    insert_pair(pairs, pair_index, key_id, value_id, self.strict)?;
-                    idx += 1;
+                        Error::decode("object field missing ':'"),
+                    ));
                 }
-                continue;
             }
-
-            return Err(self.attach_location_for_slice(
-                scan,
-                content,
-                Error::decode("object field missing ':'"),
-            ));
         }
         Ok(idx)
     }
@@ -1035,49 +1029,33 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         Ok(StringRef::Owned(out))
     }
 
-    fn split_key_value<'c>(&self, line: &'c str) -> Result<Option<(&'c str, &'c str)>> {
-        if line.is_ascii() {
-            let bytes = line.as_bytes();
-            if memchr(b'"', bytes).is_none() && memchr(b'\\', bytes).is_none() {
-                if let Some(idx) = memchr(b':', bytes) {
-                    return Ok(Some((&line[..idx], &line[idx + 1..])));
-                }
-                return Ok(None);
-            }
-        }
-        let mut in_quotes = false;
-        let mut escape = false;
-        for (idx, byte) in line.as_bytes().iter().enumerate() {
-            if escape {
-                escape = false;
-                continue;
-            }
-            if in_quotes {
-                if *byte == b'\\' {
-                    escape = true;
-                    continue;
-                }
-                if *byte == b'"' {
-                    in_quotes = false;
-                }
-                continue;
-            }
-            if *byte == b'"' {
-                in_quotes = true;
-                continue;
-            }
-            if *byte == b':' {
-                return Ok(Some((&line[..idx], &line[idx + 1..])));
-            }
-        }
-        if in_quotes {
-            return Err(Error::decode("unterminated string"));
-        }
-        Ok(None)
+    fn parse_line(&self, line: &'a str) -> Result<LineContent<'a>> {
+        let field = match Structure::of(line)? {
+            Structure::Bracket(at) => match self.parse_array_header_at(line, at)? {
+                Some(header) => return Ok(LineContent::Header(header)),
+                None => split_key_value(line)?,
+            },
+            Structure::Colon(at) => Some((&line[..at], &line[at + 1..])),
+            Structure::Plain => None,
+        };
+        Ok(field.map_or(LineContent::Other, |(key, value)| {
+            LineContent::Field(key, value)
+        }))
     }
 
     fn parse_array_header(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
-        match self.parse_array_header_inner(line) {
+        match Structure::of(line)? {
+            Structure::Bracket(at) => self.parse_array_header_at(line, at),
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_array_header_at(
+        &self,
+        line: &'a str,
+        bracket_start: usize,
+    ) -> Result<Option<HeaderLine<'a>>> {
+        match self.parse_array_header_inner(line, bracket_start) {
             Ok(header) => Ok(header),
             Err(err)
                 if !self.strict
@@ -1102,10 +1080,11 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
     }
 
-    fn parse_array_header_inner(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
-        let Some(bracket_start) = super::header_bracket(line)? else {
-            return Ok(None);
-        };
+    fn parse_array_header_inner(
+        &self,
+        line: &'a str,
+        bracket_start: usize,
+    ) -> Result<Option<HeaderLine<'a>>> {
         let bracket_end = match line[bracket_start + 1..].find(']') {
             Some(idx) => bracket_start + 1 + idx,
             None => return Err(Error::decode("unterminated array header")),
@@ -1576,24 +1555,51 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     }
 
     fn intern_key(&mut self, key: &SmolStr) -> usize {
-        if let Some(&id) = self.key_lookup.get(key.as_str()) {
-            return id;
-        }
-        self.insert_new_key(key)
+        self.find_key(key)
+            .unwrap_or_else(|| self.insert_new_key(key.clone()))
     }
 
     fn parse_object_key_id(&mut self, token: &'a str) -> Result<usize> {
         let text = self.parse_key_text(token)?;
-        if let Some(&id) = self.key_lookup.get(text.as_ref()) {
-            return Ok(id);
-        }
-        Ok(self.insert_new_key(&SmolStr::new(text)))
+        Ok(self
+            .find_key(&text)
+            .unwrap_or_else(|| self.insert_new_key(SmolStr::new(text))))
     }
 
-    fn insert_new_key(&mut self, key: &SmolStr) -> usize {
+    /// Looks a key up, trying first the one that followed the previous key last time.
+    /// List items mostly repeat their keys in order.
+    fn find_key(&mut self, key: &str) -> Option<usize> {
+        let keys = &self.arena.keys;
+        let guess = *self.next_keys.get(self.last_key)?;
+        if keys[guess] == key {
+            self.last_key = guess;
+            return Some(guess);
+        }
+        let id = if keys.len() <= LINEAR_KEYS {
+            keys.iter().position(|other| other == key)?
+        } else {
+            *self.key_lookup.get(key)?
+        };
+        self.next_keys[self.last_key] = id;
+        self.last_key = id;
+        Some(id)
+    }
+
+    fn insert_new_key(&mut self, key: SmolStr) -> usize {
         let id = self.arena.keys.len();
-        self.arena.keys.push(key.clone());
-        self.key_lookup.insert(key.clone(), id);
+        self.arena.keys.push(key);
+        if id == LINEAR_KEYS {
+            self.key_lookup
+                .extend(self.arena.keys.iter().cloned().zip(0..));
+        } else if id > LINEAR_KEYS {
+            self.key_lookup.insert(self.arena.keys[id].clone(), id);
+        }
+        // The first key follows itself until another one does.
+        if let Some(next) = self.next_keys.get_mut(self.last_key) {
+            *next = id;
+        }
+        self.next_keys.push(0);
+        self.last_key = id;
         id
     }
 
@@ -1673,6 +1679,12 @@ struct HeaderLine<'a> {
     keyed: bool,
     fields: Option<Vec<FieldEntry>>,
     inline: Option<&'a str>,
+}
+
+enum LineContent<'a> {
+    Header(HeaderLine<'a>),
+    Field(&'a str, &'a str),
+    Other,
 }
 
 struct FieldEntry {
