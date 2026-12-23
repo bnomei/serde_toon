@@ -34,6 +34,8 @@ pub(super) enum Node {
     Array {
         /// Every item is a scalar.
         flat: bool,
+        /// The text from the first to the last item is what the array shows.
+        dense: bool,
         len: usize,
         size: usize,
     },
@@ -94,13 +96,16 @@ pub(super) struct Document {
     delimiter: char,
     /// How many arrays and objects were opened.
     containers: usize,
-    /// How many arrays were opened and keys were added to the text.
+    /// How many arrays were opened, keys were added to the text and values failed.
     interruptions: usize,
     /// A finished node that the next value probably resembles: the previous element,
     /// or the same field of the previous row.
     twin: Option<usize>,
     /// Parsing stopped at a key that means something to `serde_json::Value` alone.
     has_private_key: bool,
+    /// A `Serialize` impl ignored an error. Objects that never closed may have left
+    /// repeated keys in lists that others share.
+    ignored_error: bool,
 }
 
 /// Prefix of the names that `serde_json` gives to numbers (with `arbitrary_precision`)
@@ -150,6 +155,7 @@ impl Document {
             interruptions: 0,
             twin: None,
             has_private_key: false,
+            ignored_error: false,
         }
     }
 
@@ -302,6 +308,22 @@ impl Document {
         }
     }
 
+    /// Serializes the value of an item or entry, whose node will be at `start`.
+    ///
+    /// A `Serialize` impl may ignore that this fails and go on. Then nothing of the value
+    /// may show, but its keys and text stay, because other objects may share the keys.
+    fn push_serialize<T: Serialize + ?Sized>(&mut self, start: usize, value: &T) -> Result<()> {
+        let containers = self.containers;
+        let result = value.serialize(&mut *self);
+        if result.is_err() {
+            self.nodes.truncate(start);
+            self.containers = containers;
+            self.interruptions += 1;
+            self.ignored_error = true;
+        }
+        result
+    }
+
     fn start_item(&mut self, open: &OpenArray) {
         self.twin = open.twin;
     }
@@ -313,9 +335,10 @@ impl Document {
     }
 
     fn close_array(&mut self, open: OpenArray) {
-        let (flat, _) = self.unchanged_since(open.start);
+        let (flat, dense) = self.unchanged_since(open.start);
         self.nodes[open.start] = Node::Array {
             flat,
+            dense,
             len: open.len,
             size: self.nodes.len() - open.start,
         };
@@ -445,8 +468,6 @@ impl Document {
     #[inline]
     fn finish_entry(&mut self, open: &mut OpenObject) {
         let key = open.key;
-        // Panic because this is a bug in the `Serialize` impl, as `serde_json` does.
-        assert!(key != NO_KEY, "serialize_value called before serialize_key");
         open.key = NO_KEY;
         if open.len == 0 {
             open.first = key;
@@ -464,7 +485,7 @@ impl Document {
     }
 
     fn close_object(&mut self, mut open: OpenObject) {
-        if open.shared < open.len {
+        if open.shared < open.len || self.ignored_error {
             self.drop_duplicate_keys(&mut open);
         }
         let (flat, dense) = self.unchanged_since(open.start);
@@ -583,7 +604,7 @@ pub(super) struct Items<'a> {
 impl Items<'_> {
     fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         self.document.start_item(&self.open);
-        value.serialize(&mut *self.document)?;
+        self.document.push_serialize(self.open.item, value)?;
         self.document.finish_item(&mut self.open);
         Ok(())
     }
@@ -608,7 +629,7 @@ pub(super) struct Entries<'a> {
 impl Entries<'_> {
     fn push<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<()> {
         self.document.push_field(&mut self.open, key);
-        value.serialize(&mut *self.document)?;
+        self.document.push_serialize(self.open.value, value)?;
         self.document.finish_entry(&mut self.open);
         Ok(())
     }
@@ -927,9 +948,18 @@ impl ser::SerializeMap for Entries<'_> {
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        value.serialize(&mut *self.document)?;
-        self.document.finish_entry(&mut self.open);
-        Ok(())
+        // Panic because this is a bug in the `Serialize` impl, as `serde_json` does.
+        assert!(
+            self.open.key != NO_KEY,
+            "serialize_value called before serialize_key"
+        );
+        let result = self.document.push_serialize(self.open.value, value);
+        if result.is_ok() {
+            self.document.finish_entry(&mut self.open);
+        } else {
+            self.open.key = NO_KEY;
+        }
+        result
     }
 
     fn end(self) -> Result<()> {

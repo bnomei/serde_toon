@@ -335,10 +335,17 @@ impl<'d, S: Sink> Encoder<'d, S> {
         }
 
         self.out.push(b':');
-        if let Node::Array { flat: true, .. } = self.node(at) {
+        if let Node::Array {
+            flat: true, dense, ..
+        } = self.node(at)
+        {
             if len > 0 {
                 self.out.push(b' ');
-                self.append_scalars(at + 1, at + len);
+                if dense {
+                    self.append_scalars(at + 1, at + len);
+                } else {
+                    self.append_each_scalar(at + 1, at + len);
+                }
             }
             return self.finish_line();
         }
@@ -410,14 +417,9 @@ impl<'d, S: Sink> Encoder<'d, S> {
             first += 1;
         }
         if dense {
-            return self.append_scalars(first, last);
-        }
-        self.append_scalar(first);
-        for at in first + 1..=last {
-            if self.node(at).is_scalar() {
-                self.out.push(self.delimiter as u8);
-                self.append_scalar(at);
-            }
+            self.append_scalars(first, last);
+        } else {
+            self.append_each_scalar(first, last);
         }
     }
 
@@ -647,6 +649,17 @@ impl<'d, S: Sink> Encoder<'d, S> {
         }
     }
 
+    /// Writes the scalars among the nodes from one scalar to another.
+    fn append_each_scalar(&mut self, first: usize, last: usize) {
+        self.append_scalar(first);
+        for at in first + 1..=last {
+            if self.node(at).is_scalar() {
+                self.out.push(self.delimiter as u8);
+                self.append_scalar(at);
+            }
+        }
+    }
+
     fn append_scalar(&mut self, at: usize) {
         if let Node::Scalar { start, len } = self.node(at) {
             self.out
@@ -675,7 +688,7 @@ impl<'d, S: Sink> Encoder<'d, S> {
                 self.out.push(b'\n');
             }
             self.has_lines = true;
-            self.out.resize(self.out.len() + indent, b' ');
+            self.out.extend(std::iter::repeat_n(b' ', indent));
         }
         if marked {
             self.out.extend_from_slice(b"- ");

@@ -41,6 +41,42 @@ impl Serialize for Reentrant {
     }
 }
 
+/// Fails after a part of it was written.
+struct Failing;
+
+impl Serialize for Failing {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("Failing", 2)?;
+        row.serialize_field("x", &["written"])?;
+        Err(serde::ser::Error::custom("fails"))
+    }
+}
+
+/// Leaves out what fails.
+struct SkippingList;
+
+impl Serialize for SkippingList {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        seq.serialize_element(&1)?;
+        let _ = seq.serialize_element(&Failing);
+        seq.serialize_element(&2)?;
+        seq.end()
+    }
+}
+
+struct SkippingRow;
+
+impl Serialize for SkippingRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("SkippingRow", 3)?;
+        row.serialize_field("a", &1)?;
+        let _ = row.serialize_field("b", &Failing);
+        row.serialize_field("c", &2)?;
+        row.end()
+    }
+}
+
 #[derive(Serialize)]
 enum Shape {
     Unit,
@@ -57,6 +93,8 @@ enum Shape {
 #[case::bool_keys(BTreeMap::from([(false, 1.5), (true, f64::NAN)]))]
 #[case::bytes(Bytes)]
 #[case::reentrant(Reentrant)]
+#[case::ignored_error_in_a_list(SkippingList)]
+#[case::ignored_errors_in_rows([SkippingRow, SkippingRow])]
 #[case::enums([Shape::Unit, Shape::Newtype(0.1), Shape::Tuple(1, None), Shape::Struct { x: -5, y: ',' }])]
 fn matches_the_json_value_tree(#[case] value: impl Serialize) {
     let tree = serde_json::to_value(&value).unwrap();
