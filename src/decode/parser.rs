@@ -1253,6 +1253,8 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let field = match Structure::of(line)? {
             Structure::Bracket(at) => match self.parse_array_header_at(line, at)? {
                 Some(header) => return Ok(LineContent::Header(header)),
+                // Text such as `[x] task`. No colon and no open quote comes before the bracket.
+                None if memchr2(b':', b'"', &line.as_bytes()[at..]).is_none() => None,
                 None => split_key_value(line)?,
             },
             Structure::Colon(at) => Some((&line[..at], &line[at + 1..])),
