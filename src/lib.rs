@@ -311,6 +311,9 @@ fn detect_auto_kind(input: &str) -> AutoDetectKind {
     if ch.is_ascii_alphabetic() || ch == '_' {
         return AutoDetectKind::Toon;
     }
+    if is_root_array_header(input) {
+        return AutoDetectKind::Toon;
+    }
     // Both key detectors require a colon. Skip their scans on long scalar arrays.
     if ch == '[' && input.len() >= 64 && memchr::memchr(b':', input.as_bytes()).is_none() {
         return AutoDetectKind::Uncertain;
@@ -328,6 +331,16 @@ fn detect_auto_kind(input: &str) -> AutoDetectKind {
     } else {
         AutoDetectKind::Uncertain
     }
+}
+
+/// Whether the input starts like `[3]{` or `[3]:`, where JSON would have to end after `]`.
+fn is_root_array_header(input: &str) -> bool {
+    let Some(rest) = input.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let rest = rest.strip_prefix(['|', '\t']).unwrap_or(rest);
+    rest.starts_with("]{") || rest.starts_with("]:")
 }
 
 fn find_json_quoted_key(input: &str) -> Option<usize> {
