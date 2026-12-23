@@ -87,36 +87,48 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn run_encode(args: &Args, input: &str, input_source: &InputSource) -> Result<(), Box<dyn Error>> {
-    let value: Value = serde_json::from_str(input)?;
-    run_encode_value(args, &value, input_source)
+    let toon = encode_json(args, input)?;
+    write_toon(args, input, &toon, input_source)
 }
 
-fn run_encode_value(
+fn encode_json(args: &Args, input: &str) -> Result<String, Box<dyn Error>> {
+    let options = build_encode_options(args);
+    serde_toon::to_string_from_json_str_with_options(input, &options).map_err(|err| {
+        // Report what `serde_json` says, without the library's prefix.
+        match err.source() {
+            Some(json_err) => json_err.to_string().into(),
+            None => err.into(),
+        }
+    })
+}
+
+/// Writes the encoded form of the JSON text `input`.
+fn write_toon(
     args: &Args,
-    value: &Value,
+    input: &str,
+    toon: &str,
     input_source: &InputSource,
 ) -> Result<(), Box<dyn Error>> {
-    let options = build_encode_options(args);
     let output_target = OutputTarget::from_arg(args.output.as_deref());
 
-    if args.stats {
-        let toon = serde_toon::to_string_with_options(value, &options)?;
-        write_output(output_target.path(), toon.as_bytes())?;
-        let leading_newlines = if let OutputTarget::File(path) = &output_target {
-            report_status(Mode::Encode, input_source, path);
-            1
-        } else {
-            2
-        };
-        print_stats(value, &toon, leading_newlines)?;
-        return Ok(());
-    }
-
     with_output_writer(output_target.path(), |writer| {
-        serde_toon::to_writer_with_options(writer, value, &options).map_err(|err| err.into())
+        writer.write_all(toon.as_bytes()).map_err(|err| {
+            if args.stats {
+                err.into()
+            } else {
+                format!("write failed: {err}").into()
+            }
+        })
     })?;
     if let OutputTarget::File(path) = &output_target {
         report_status(Mode::Encode, input_source, path);
+    }
+    if args.stats {
+        let leading_newlines = match output_target {
+            OutputTarget::File(_) => 1,
+            OutputTarget::Stdout => 2,
+        };
+        print_stats(&serde_json::from_str(input)?, toon, leading_newlines)?;
     }
     Ok(())
 }
@@ -146,8 +158,8 @@ fn run_decode_value(
 fn run_auto_detect(args: &Args, input_source: &InputSource) -> Result<(), Box<dyn Error>> {
     let input = read_input_text(input_source)?;
     match detect_auto_kind(&input) {
-        AutoDetectKind::Json => match serde_json::from_str::<Value>(&input) {
-            Ok(value) => run_encode_value(args, &value, input_source),
+        AutoDetectKind::Json => match encode_json(args, &input) {
+            Ok(toon) => write_toon(args, &input, &toon, input_source),
             Err(json_err) => match decode_value_from_str(args, &input) {
                 Ok(value) => run_decode_value(args, &value, input_source),
                 Err(toon_err) => Err(auto_detect_error(json_err, toon_err)),
@@ -155,8 +167,8 @@ fn run_auto_detect(args: &Args, input_source: &InputSource) -> Result<(), Box<dy
         },
         AutoDetectKind::Toon => match decode_value_from_str(args, &input) {
             Ok(value) => run_decode_value(args, &value, input_source),
-            Err(toon_err) => match serde_json::from_str::<Value>(&input) {
-                Ok(value) => run_encode_value(args, &value, input_source),
+            Err(toon_err) => match encode_json(args, &input) {
+                Ok(toon) => write_toon(args, &input, &toon, input_source),
                 Err(json_err) => Err(auto_detect_error(json_err, toon_err)),
             },
         },
@@ -327,9 +339,7 @@ fn is_ident_continue_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.'
 }
 
-fn auto_detect_error(json_err: serde_json::Error, toon_err: Box<dyn Error>) -> Box<dyn Error> {
-    let json_err = json_err.to_string();
-    let toon_err = toon_err.to_string();
+fn auto_detect_error(json_err: Box<dyn Error>, toon_err: Box<dyn Error>) -> Box<dyn Error> {
     format!("input is neither valid JSON nor TOON: json error: {json_err}; toon error: {toon_err}")
         .into()
 }
@@ -417,13 +427,6 @@ where
             f(&mut handle)
         }
     }
-}
-
-fn write_output(path: Option<&str>, data: &[u8]) -> Result<(), Box<dyn Error>> {
-    with_output_writer(path, |writer| {
-        writer.write_all(data)?;
-        Ok(())
-    })
 }
 
 fn write_json(writer: &mut dyn Write, value: &Value, indent: usize) -> Result<(), Box<dyn Error>> {
