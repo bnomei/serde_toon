@@ -64,3 +64,17 @@ fn arena_decode_matches_tabular_fixtures() {
         assert_eq!(actual, case.expected, "decode mismatch for {name}");
     }
 }
+
+#[test]
+fn only_numbers_decode_as_numbers() {
+    use serde_toon::from_str;
+
+    assert_eq!(from_str::<u8>("5").unwrap(), 5);
+    // Quotes make a string, even around digits.
+    for input in ["\"5\"", "5a", "true", "null", "a: 5", "[1]: 5"] {
+        assert!(from_str::<u8>(input).is_err(), "u8 from {input}");
+        assert!(from_str::<i32>(input).is_err(), "i32 from {input}");
+        assert!(from_str::<f32>(input).is_err(), "f32 from {input}");
+        assert!(from_str::<u64>(input).is_err(), "u64 from {input}");
+    }
+}

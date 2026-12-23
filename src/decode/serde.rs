@@ -54,14 +54,11 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
                 NodeData::Bool(value) => visitor.visit_bool(value),
                 _ => Err(Self::Error::custom("invalid bool payload")),
             },
-            NodeKind::String => match node.data {
-                NodeData::String(index) => self
-                    .arena
-                    .get_str(index)
-                    .map(|s| visitor.visit_str(s))
-                    .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
-                _ => Err(Self::Error::custom("invalid string payload")),
-            },
+            NodeKind::String => self
+                .arena
+                .node_text(node)
+                .map(|s| visitor.visit_str(s))
+                .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
             NodeKind::Number => {
                 let s = parse_number_str(self.arena, node)?;
                 if s == "-0" {
@@ -222,14 +219,10 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
         if node.kind != NodeKind::String {
             return Err(Self::Error::custom("expected string"));
         }
-        match node.data {
-            NodeData::String(index) => self
-                .arena
-                .get_str(index)
-                .map(|s| visitor.visit_str(s))
-                .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
-            _ => Err(Self::Error::custom("invalid string payload")),
-        }
+        self.arena
+            .node_text(node)
+            .map(|s| visitor.visit_str(s))
+            .unwrap_or_else(|| Err(Self::Error::custom("invalid string span")))
     }
 
     fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -240,14 +233,10 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
         if node.kind != NodeKind::String {
             return Err(Self::Error::custom("expected string"));
         }
-        match node.data {
-            NodeData::String(index) => self
-                .arena
-                .get_str(index)
-                .map(|s| visitor.visit_string(s.to_string()))
-                .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
-            _ => Err(Self::Error::custom("invalid string payload")),
-        }
+        self.arena
+            .node_text(node)
+            .map(|s| visitor.visit_string(s.to_string()))
+            .unwrap_or_else(|| Err(Self::Error::custom("invalid string span")))
     }
 
     fn deserialize_bytes<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -258,14 +247,10 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
         if node.kind != NodeKind::String {
             return Err(Self::Error::custom("expected string"));
         }
-        match node.data {
-            NodeData::String(index) => self
-                .arena
-                .get_str(index)
-                .map(|s| visitor.visit_bytes(s.as_bytes()))
-                .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
-            _ => Err(Self::Error::custom("invalid string payload")),
-        }
+        self.arena
+            .node_text(node)
+            .map(|s| visitor.visit_bytes(s.as_bytes()))
+            .unwrap_or_else(|| Err(Self::Error::custom("invalid string span")))
     }
 
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -276,14 +261,10 @@ impl<'de> de::Deserializer<'de> for &mut ArenaDeserializer<'de> {
         if node.kind != NodeKind::String {
             return Err(Self::Error::custom("expected string"));
         }
-        match node.data {
-            NodeData::String(index) => self
-                .arena
-                .get_str(index)
-                .map(|s| visitor.visit_byte_buf(s.as_bytes().to_vec()))
-                .unwrap_or_else(|| Err(Self::Error::custom("invalid string span"))),
-            _ => Err(Self::Error::custom("invalid string payload")),
-        }
+        self.arena
+            .node_text(node)
+            .map(|s| visitor.visit_byte_buf(s.as_bytes().to_vec()))
+            .unwrap_or_else(|| Err(Self::Error::custom("invalid string span")))
     }
 
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
@@ -518,12 +499,12 @@ fn parse_number_str<'a>(
     arena: &'a ArenaView<'a>,
     node: &crate::arena::Node,
 ) -> Result<&'a str, ArenaDeError> {
-    match node.data {
-        NodeData::Number(index) => arena
-            .get_num_str(index)
-            .ok_or_else(|| ArenaDeError::custom("invalid number span")),
-        _ => Err(ArenaDeError::custom("invalid number payload")),
+    if node.kind != NodeKind::Number {
+        return Err(ArenaDeError::custom("invalid number payload"));
     }
+    arena
+        .node_text(node)
+        .ok_or_else(|| ArenaDeError::custom("invalid number span"))
 }
 
 fn parse_i64(arena: &ArenaView<'_>, node: &crate::arena::Node) -> Result<i64, ArenaDeError> {

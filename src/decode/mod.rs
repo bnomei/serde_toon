@@ -216,33 +216,24 @@ fn arena_to_value(
             NodeData::Bool(value) => Ok(Value::Bool(value)),
             _ => Err(Error::decode("invalid bool payload")),
         },
-        NodeKind::String => match node.data {
-            NodeData::String(index) => match strings.get_mut(index) {
-                Some(StringRef::Owned(value)) => {
+        NodeKind::String => {
+            if let NodeData::String(index) = node.data {
+                if let Some(StringRef::Owned(value)) = strings.get_mut(index) {
                     let mut value = std::mem::take(value);
                     value.shrink_to_fit();
-                    Some(value)
+                    return Ok(Value::String(value));
                 }
-                Some(StringRef::Span(span)) => {
-                    arena.input.get(span.start..span.end).map(str::to_string)
-                }
-                None => arena.get_str(index).map(str::to_string),
             }
-            .map(Value::String)
-            .ok_or_else(|| Error::decode("invalid string span")),
-            _ => Err(Error::decode("invalid string payload")),
-        },
-        NodeKind::Number => match node.data {
-            NodeData::Number(index) => {
-                let token = arena
-                    .get_num_str(index)
-                    .ok_or_else(|| Error::decode("invalid number span"))?;
-                number_value(token)
-                    .map(Value::Number)
-                    .ok_or_else(|| Error::decode("invalid number"))
-            }
-            _ => Err(Error::decode("invalid number payload")),
-        },
+            arena
+                .node_text(node)
+                .map(|value| Value::String(value.to_string()))
+                .ok_or_else(|| Error::decode("invalid string span"))
+        }
+        NodeKind::Number => arena
+            .node_text(node)
+            .and_then(number_value)
+            .map(Value::Number)
+            .ok_or_else(|| Error::decode("invalid number")),
         NodeKind::Array => array_to_values(arena, strings, arena.children(node)).map(Value::Array),
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);

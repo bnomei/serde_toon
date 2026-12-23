@@ -258,7 +258,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 values.push(self.empty_string_node());
             } else if token == "[]" {
                 let span = self.span_for(token);
-                values.push(self.push_string(StringRef::Span(span)));
+                values.push(self.push_span(NodeKind::String, span));
             } else {
                 values.push(self.parse_value_token_trimmed(token)?);
             }
@@ -427,7 +427,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     self.empty_string_node()
                 } else if token == "[]" {
                     let span = self.span_for(token);
-                    self.push_string(StringRef::Span(span))
+                    self.push_span(NodeKind::String, span)
                 } else {
                     self.parse_value_token_trimmed(token)?
                 });
@@ -556,7 +556,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     self.empty_string_node()
                 } else if *token == "[]" {
                     let span = self.span_for(token);
-                    self.push_string(StringRef::Span(span))
+                    self.push_span(NodeKind::String, span)
                 } else {
                     self.parse_value_token_trimmed(token)
                         .map_err(|err| self.attach_location_for_slice(scan, token, err))?
@@ -931,10 +931,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         };
         if bounded_uint || is_number_token(token) {
             let span = self.span_for(token);
-            return Ok(self.push_number(span));
+            return Ok(self.push_span(NodeKind::Number, span));
         }
         let span = self.span_for(token);
-        Ok(self.push_string(StringRef::Span(span)))
+        Ok(self.push_span(NodeKind::String, span))
     }
 
     fn parse_key_token(&self, token: &'a str) -> Result<KeyToken> {
@@ -1447,15 +1447,26 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     }
 
     fn push_string(&mut self, string_ref: StringRef) -> usize {
-        let index = self.arena.strings.len();
-        self.arena.strings.push(string_ref);
-        self.push_node(NodeKind::String, NodeData::String(index))
+        match string_ref {
+            StringRef::Span(span) => self.push_span(NodeKind::String, span),
+            StringRef::Owned(_) => {
+                let index = self.arena.strings.len();
+                self.arena.strings.push(string_ref);
+                self.push_node(NodeKind::String, NodeData::String(index))
+            }
+        }
     }
 
-    fn push_number(&mut self, span: Span) -> usize {
-        let index = self.arena.numbers.len();
-        self.arena.numbers.push(span);
-        self.push_node(NodeKind::Number, NodeData::Number(index))
+    /// Adds a string or number that appears in the input as it is.
+    fn push_span(&mut self, kind: NodeKind, span: Span) -> usize {
+        let index = self.arena.nodes.len();
+        self.arena.nodes.push(Node {
+            kind,
+            data: NodeData::None,
+            first_child: span.start,
+            child_len: span.end - span.start,
+        });
+        index
     }
 
     fn push_bool(&mut self, value: bool) -> usize {
@@ -1475,7 +1486,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         if let Some(id) = self.empty_string_node {
             return id;
         }
-        let id = self.push_string(StringRef::Owned(String::new()));
+        let id = self.push_span(NodeKind::String, Span { start: 0, end: 0 });
         self.empty_string_node = Some(id);
         id
     }

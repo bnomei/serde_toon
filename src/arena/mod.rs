@@ -39,7 +39,9 @@ pub struct Pair {
 #[derive(Debug)]
 pub struct Node {
     pub kind: NodeKind,
+    /// Where the children start, or the text of a string or number without `data`.
     pub first_child: usize,
+    /// The number of children, or of bytes of that text.
     pub child_len: usize,
     pub data: NodeData,
 }
@@ -155,6 +157,17 @@ impl<'a> ArenaView<'a> {
     pub fn get_num_str(&self, index: usize) -> Option<&'a str> {
         let span = self.numbers.get(index)?;
         self.input.get(span.start..span.end)
+    }
+
+    /// The text of a string or number. Only strings with escapes have an entry in `strings`.
+    pub(crate) fn node_text(&self, node: &Node) -> Option<&str> {
+        match node.data {
+            NodeData::None => self
+                .input
+                .get(node.first_child..node.first_child + node.child_len),
+            NodeData::String(index) => self.get_str(index),
+            _ => None,
+        }
     }
 
     pub fn get_key(&self, index: usize) -> Option<&str> {
