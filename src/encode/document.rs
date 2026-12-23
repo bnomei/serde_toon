@@ -106,6 +106,12 @@ impl Document {
         }
     }
 
+    /// Compares bytes, which spares `string`'s character boundary checks.
+    fn is_text(&self, at: usize, text: &str) -> bool {
+        matches!(self.nodes[at], Node::String { start, len }
+            if self.text.as_bytes()[start..start + len] == *text.as_bytes())
+    }
+
     fn push_value(&mut self, value: &Value) {
         match value {
             Value::Null => self.nodes.push(Node::Null),
@@ -222,7 +228,7 @@ impl Document {
             open.key = Some(unused);
         }
         if let (Some(twin), Some(at)) = (open.twin, open.twin_key) {
-            if at < twin + self.nodes[twin].size() && self.string(at) == key {
+            if at < twin + self.nodes[twin].size() && self.is_text(at, key) {
                 self.nodes.push(self.nodes[at]);
                 self.twin = Some(at + 1);
                 return;
