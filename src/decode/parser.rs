@@ -15,8 +15,8 @@ use crate::{DecodeOptions, Error, Indent, Result};
 use super::pool::with_lists;
 use super::scan::{scan_lines, ScanLine, ScanResult};
 use super::{
-    has_control_character, number_syntax, split_delimited, split_key_value, split_row, trim_ascii,
-    NumberSyntax, Structure, TokenBuf,
+    first_unquoted, has_control_character, matching_brace, number_syntax, split_delimited,
+    split_key_value, split_row, split_top_level, trim_ascii, NumberSyntax, Structure, TokenBuf,
 };
 
 /// Up to this many distinct keys, comparing them is cheaper than building any index.
@@ -26,6 +26,9 @@ const TAGGED_KEYS: usize = 64;
 
 /// Up to this many pairs, comparing ids is cheaper than building a hash index.
 const LINEAR_PAIRS: usize = 64;
+
+/// Up to this many fields in a table header, comparing names is cheaper than hashing them.
+const LINEAR_FIELDS: usize = 32;
 
 /// An id that no key has.
 const NO_KEY: usize = usize::MAX;
@@ -1257,7 +1260,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
 
     fn parse_field_entries(&self, input: &'a str, delimiter: char) -> Result<Vec<FieldEntry>> {
         let tokens = split_top_level(input, delimiter)?;
-        let mut result = Vec::with_capacity(tokens.len());
+        let mut result: Vec<FieldEntry> = Vec::with_capacity(tokens.len());
         let mut names = HashMap::<SmolStr, ()>::new();
         for token in tokens {
             let token = trim_ascii(token);
@@ -1283,8 +1286,18 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                 (token, Vec::new())
             };
             let key = self.parse_key_token(name)?;
-            if self.strict && names.insert(key.value.clone(), ()).is_some() {
-                return Err(Error::decode("duplicate field name"));
+            if self.strict {
+                let is_duplicate = if result.len() < LINEAR_FIELDS {
+                    result.iter().any(|field| field.key.value == key.value)
+                } else {
+                    if names.is_empty() {
+                        names.extend(result.iter().map(|field| (field.key.value.clone(), ())));
+                    }
+                    names.insert(key.value.clone(), ()).is_some()
+                };
+                if is_duplicate {
+                    return Err(Error::decode("duplicate field name"));
+                }
             }
             result.push(FieldEntry { key, children });
         }
@@ -1700,112 +1713,4 @@ fn insert_pair(
     }
     pairs.push(Pair { key, value });
     Ok(())
-}
-
-fn first_unquoted(input: &str, needle: u8) -> Option<usize> {
-    let mut quoted = false;
-    let mut escaped = false;
-    for (idx, &byte) in input.as_bytes().iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted && byte == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if byte == b'"' {
-            quoted = !quoted;
-            continue;
-        }
-        if !quoted && byte == needle {
-            return Some(idx);
-        }
-    }
-    None
-}
-
-fn matching_brace(input: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (idx, &byte) in input.as_bytes().iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted && byte == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if byte == b'"' {
-            quoted = !quoted;
-            continue;
-        }
-        if quoted {
-            continue;
-        }
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
-    // The delimiters of nested fields belong to deeper calls. Counting them here would make
-    // room for them at every level.
-    let mut result = Vec::new();
-    if !input.contains('{') {
-        result.reserve(input.matches(delimiter).count() + 1);
-    }
-    let mut start = 0;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (idx, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            quoted = !quoted;
-            continue;
-        }
-        if quoted {
-            continue;
-        }
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::decode("unmatched field brace"))?
-            }
-            _ if ch == delimiter && depth == 0 => {
-                result.push(&input[start..idx]);
-                start = idx + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    if quoted {
-        return Err(Error::decode("unterminated string"));
-    }
-    if depth != 0 {
-        return Err(Error::decode("unterminated field list"));
-    }
-    result.push(&input[start..]);
-    Ok(result)
 }

@@ -1906,6 +1906,10 @@ fn skip_quoted(bytes: &[u8], mut at: usize) -> Option<usize> {
 }
 
 fn first_unquoted(input: &str, needle: u8) -> Option<usize> {
+    let first = memchr(needle, input.as_bytes())?;
+    if memchr(b'"', &input.as_bytes()[..first]).is_none() {
+        return Some(first);
+    }
     let mut quoted = false;
     let mut escaped = false;
     for (idx, &byte) in input.as_bytes().iter().enumerate() {
@@ -1928,7 +1932,13 @@ fn first_unquoted(input: &str, needle: u8) -> Option<usize> {
     None
 }
 
+/// Where the brace that starts `input` is closed.
 fn matching_brace(input: &str) -> Option<usize> {
+    // Most field lists hold neither quotes nor other lists.
+    let first = 1 + memchr3(b'"', b'{', b'}', &input.as_bytes()[1..])?;
+    if input.as_bytes()[first] == b'}' {
+        return Some(first);
+    }
     let mut depth = 0usize;
     let mut quoted = false;
     let mut escaped = false;
@@ -1962,13 +1972,15 @@ fn matching_brace(input: &str) -> Option<usize> {
     None
 }
 
-fn split_top_level(input: &str, delimiter: char) -> Result<Vec<&str>> {
-    // The delimiters of nested fields belong to deeper calls. Counting them here would make
-    // room for them at every level.
-    let mut result = Vec::new();
-    if !input.contains('{') {
-        result.reserve(input.matches(delimiter).count() + 1);
+fn split_top_level(input: &str, delimiter: char) -> Result<TokenBuf<'_>> {
+    if memchr3(b'"', b'{', b'}', input.as_bytes()).is_none() {
+        let mut result = TokenBuf::with_capacity(input.matches(delimiter).count() + 1);
+        result.extend(input.split(delimiter));
+        return Ok(result);
     }
+    // Do not make room for every delimiter: those of nested fields belong to deeper calls,
+    // and each level would count them again.
+    let mut result = TokenBuf::new();
     let mut start = 0;
     let mut depth = 0usize;
     let mut quoted = false;
