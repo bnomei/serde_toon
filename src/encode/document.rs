@@ -5,8 +5,10 @@
 //! `serde_json::to_value` (key conversion, last duplicate wins, error values) without
 //! allocating per key and per string.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::{self, Display, Write as _};
+use std::mem::take;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Impossible, Serialize, SerializeMap as _, Serializer as _};
@@ -67,7 +69,6 @@ impl Node {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Document {
     pub(super) nodes: Vec<Node>,
     pub(super) text: String,
@@ -83,15 +84,49 @@ pub(super) struct Document {
 /// and raw values. Only its own types know whether they are special in this build.
 const PRIVATE_NAME: &str = "$serde_json::private::";
 
+/// Lists with more room than this in bytes are freed instead of kept for the next document.
+const MAX_SPARE: usize = 1024 * 1024;
+
+thread_local! {
+    /// The empty lists of the last document. Growing new ones for every document would cost
+    /// more than time: glibc may start them in memory that another thread allocated, and
+    /// `realloc` stays there, so threads that encode at once would wait for each other.
+    static SPARE: Cell<(Vec<Node>, String)> = const { Cell::new((Vec::new(), String::new())) };
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        let (mut nodes, mut text) = (take(&mut self.nodes), take(&mut self.text));
+        if nodes.capacity() * size_of::<Node>() + text.capacity() > MAX_SPARE {
+            return;
+        }
+        nodes.clear();
+        text.clear();
+        // This fails only while the thread ends.
+        let _ = SPARE.try_with(|spare| spare.set((nodes, text)));
+    }
+}
+
 impl Document {
+    fn new() -> Self {
+        let (nodes, text) = SPARE.try_with(Cell::take).unwrap_or_default();
+        Self {
+            nodes,
+            text,
+            shapes: 0,
+            twin: None,
+            has_private_key: false,
+        }
+    }
+
     pub(super) fn from_serialize<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
-        let mut document = Self::default();
+        let mut document = Self::new();
         value.serialize(&mut document)?;
         Ok(document)
     }
 
     pub(super) fn from_json(input: &str) -> Result<Self> {
-        let mut document = Self::default();
+        let mut document = Self::new();
         let mut json = serde_json::Deserializer::from_str(input);
         match document.deserialize(&mut json).and_then(|()| json.end()) {
             Err(_) if document.has_private_key => {
@@ -102,7 +137,7 @@ impl Document {
     }
 
     pub(super) fn from_value(value: &Value) -> Self {
-        let mut document = Self::default();
+        let mut document = Self::new();
         document.push_value(value);
         document
     }
