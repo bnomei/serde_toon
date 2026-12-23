@@ -893,16 +893,17 @@ impl Decoder {
 
     fn decode_row(
         &self,
-        fields: &Fields,
+        fields: &mut Fields,
         tokens: &TokenBuf<'_>,
         line: &Line,
         line_idx: usize,
+        is_last: bool,
     ) -> Result<Value> {
         let mut cells = tokens.iter().map(|token| {
             self.decode_cell(token)
                 .map_err(|err| self.attach_location_for_slice(line, line_idx, token, err))
         });
-        let row = Self::fill_row(fields, &mut cells)?;
+        let row = Self::fill_row(fields, &mut cells, is_last)?;
         // Rows may be too long in non-strict mode, but every cell must be valid.
         cells.try_for_each(|cell| cell.map(drop))?;
         Ok(Value::Object(row))
@@ -925,16 +926,25 @@ impl Decoder {
         })
     }
 
+    /// The last row takes the layout itself. More rows would be an error in strict mode.
     fn fill_row(
-        fields: &Fields,
+        fields: &mut Fields,
         cells: &mut impl ExactSizeIterator<Item = Result<Value>>,
+        is_last: bool,
     ) -> Result<Map<String, Value>> {
         let unique = fields.row.len() == fields.entries.len();
         if unique && cells.len() >= fields.leaves {
-            let mut row = copy_layout(&fields.row);
-            for (value, field) in row.values_mut().zip(&fields.entries) {
-                if let Some(children) = &field.children {
-                    fill(value, Value::Object(Self::fill_row(children, cells)?));
+            let mut row = if is_last {
+                std::mem::take(&mut fields.row)
+            } else {
+                copy_layout(&fields.row)
+            };
+            for (value, field) in row.values_mut().zip(&mut fields.entries) {
+                if let Some(children) = &mut field.children {
+                    fill(
+                        value,
+                        Value::Object(Self::fill_row(children, cells, is_last)?),
+                    );
                 } else if let Some(cell) = cells.next() {
                     fill(value, cell?);
                 }
@@ -943,9 +953,9 @@ impl Decoder {
         }
         // Non-strict: missing cells leave their field out, and the last duplicate wins.
         let mut row = Map::new();
-        for field in &fields.entries {
-            let value = if let Some(children) = &field.children {
-                Value::Object(Self::fill_row(children, cells)?)
+        for field in &mut fields.entries {
+            let value = if let Some(children) = &mut field.children {
+                Value::Object(Self::fill_row(children, cells, is_last)?)
             } else if let Some(cell) = cells.next() {
                 cell?
             } else {
@@ -1211,7 +1221,7 @@ impl Decoder {
                     ));
                 }
             };
-            if let Some(header) = header {
+            if let Some(mut header) = header {
                 if header.key.is_none() {
                     if first.line.indent != 0 {
                         return Err(self.attach_location_for_line_meta(
@@ -1221,7 +1231,7 @@ impl Decoder {
                         ));
                     }
                     let parsed = self
-                        .parse_array_from_header_stream(&header, &mut stream, 0)
+                        .parse_array_from_header_stream(&mut header, &mut stream, 0)
                         .map_err(|err| {
                             self.attach_location_for_slice(
                                 &first.line,
@@ -1401,7 +1411,7 @@ impl Decoder {
 
     fn parse_array_from_header_stream<R: BufRead>(
         &mut self,
-        header: &HeaderLine<'_>,
+        header: &mut HeaderLine<'_>,
         stream: &mut LineStream<R>,
         base_level: usize,
     ) -> Result<ParsedArray> {
@@ -1410,7 +1420,7 @@ impl Decoder {
             if header.keyed {
                 let fields = header
                     .fields
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| Error::decode("keyed header requires fields"))?;
                 let map = self.parse_keyed_block_stream(
                     stream,
@@ -1433,7 +1443,7 @@ impl Decoder {
                 });
             }
 
-            if let Some(fields) = header.fields.as_ref() {
+            if let Some(fields) = header.fields.as_mut() {
                 let rows = self.parse_tabular_block_stream(
                     stream,
                     base_level,
@@ -1503,7 +1513,7 @@ impl Decoder {
         &self,
         stream: &mut LineStream<R>,
         base_level: usize,
-        fields: &Fields,
+        fields: &mut Fields,
         delimiter: char,
         expected_len: usize,
     ) -> Result<Map<String, Value>> {
@@ -1575,7 +1585,8 @@ impl Decoder {
                     Error::decode("tabular row field count mismatch"),
                 ));
             }
-            let value = self.decode_row(fields, &tokens, &line.line, line.idx)?;
+            let is_last = self.strict && entries + 1 == expected_len;
+            let value = self.decode_row(fields, &tokens, &line.line, line.idx, is_last)?;
             self.insert_key_value(&mut map, key, value)?;
             entries += 1;
             drop(tokens);
@@ -1591,7 +1602,7 @@ impl Decoder {
         &self,
         stream: &mut LineStream<R>,
         base_level: usize,
-        fields: &Fields,
+        fields: &mut Fields,
         delimiter: char,
         expected_len: usize,
     ) -> Result<Vec<Value>> {
@@ -1672,7 +1683,8 @@ impl Decoder {
                     Error::decode("tabular row field count mismatch"),
                 ));
             }
-            rows.push(self.decode_row(fields, &tokens, &line.line, line.idx)?);
+            let is_last = self.strict && rows.len() + 1 == expected_len;
+            rows.push(self.decode_row(fields, &tokens, &line.line, line.idx, is_last)?);
             drop(tokens);
             stream.recycle(line);
         }
