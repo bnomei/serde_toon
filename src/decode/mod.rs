@@ -590,10 +590,32 @@ impl Decoder {
         Ok(out)
     }
 
-    fn parse_array_header<'a>(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
-        let Structure::Bracket(bracket_start) = Structure::of(line)? else {
-            return Ok(None);
+    fn parse_line<'a>(&self, line: &'a str) -> Result<LineContent<'a>> {
+        let field = match Structure::of(line)? {
+            Structure::Bracket(at) => match self.parse_array_header_at(line, at)? {
+                Some(header) => return Ok(LineContent::Header(header)),
+                None => split_key_value(line)?,
+            },
+            Structure::Colon(at) => Some((&line[..at], &line[at + 1..])),
+            Structure::Plain => None,
         };
+        Ok(field.map_or(LineContent::Other, |(key, value)| {
+            LineContent::Field(key, value)
+        }))
+    }
+
+    fn parse_array_header<'a>(&self, line: &'a str) -> Result<Option<HeaderLine<'a>>> {
+        match Structure::of(line)? {
+            Structure::Bracket(at) => self.parse_array_header_at(line, at),
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_array_header_at<'a>(
+        &self,
+        line: &'a str,
+        bracket_start: usize,
+    ) -> Result<Option<HeaderLine<'a>>> {
         let bracket_end = match line[bracket_start + 1..].find(']') {
             Some(idx) => bracket_start + 1 + idx,
             None => return Err(Error::decode("unterminated array header")),
@@ -1051,6 +1073,12 @@ struct HeaderLine<'a> {
     inline: Option<&'a str>,
 }
 
+enum LineContent<'a> {
+    Header(HeaderLine<'a>),
+    Field(&'a str, &'a str),
+    Other,
+}
+
 /// The columns of a table.
 struct Fields {
     /// A row without values. Rows are copies of it, so the names are hashed once.
@@ -1376,13 +1404,10 @@ impl Decoder {
             if content.starts_with('\t') {
                 return Err(Error::decode("tabs not allowed in indentation"));
             }
-            let header = match self.parse_array_header(content) {
-                Ok(header) => header,
-                Err(err) => {
-                    return Err(self.attach_location_for_slice(&line.line, line.idx, content, err));
-                }
-            };
-            if let Some(mut header) = header {
+            let parsed_line = self.parse_line(content).map_err(|err| {
+                self.attach_location_for_slice(&line.line, line.idx, content, err)
+            })?;
+            if let LineContent::Header(mut header) = parsed_line {
                 let key = header.key.take().ok_or_else(|| {
                     self.attach_location_for_slice(
                         &line.line,
@@ -1405,9 +1430,7 @@ impl Decoder {
                 continue;
             }
 
-            if let Some((key, value)) = split_key_value(content)
-                .map_err(|err| self.attach_location_for_slice(&line.line, line.idx, content, err))?
-            {
+            if let LineContent::Field(key, value) = parsed_line {
                 let key = self.parse_key_token(trim_ascii(key)).map_err(|err| {
                     self.attach_location_for_slice(&line.line, line.idx, key, err)
                 })?;
@@ -1794,13 +1817,10 @@ impl Decoder {
             return Ok(Value::Array(Vec::new()));
         }
 
-        let header = match self.parse_array_header(item_content) {
-            Ok(header) => header,
-            Err(err) => {
-                return Err(self.attach_location_for_slice(line_meta, line_idx, item_content, err));
-            }
-        };
-        if let Some(mut header) = header {
+        let parsed_line = self.parse_line(item_content).map_err(|err| {
+            self.attach_location_for_slice(line_meta, line_idx, item_content, err)
+        })?;
+        if let LineContent::Header(mut header) = parsed_line {
             let Some(key) = header.key.take() else {
                 if header.fields.is_some() {
                     return Err(self.attach_location_for_slice(
@@ -1839,10 +1859,7 @@ impl Decoder {
             return Ok(Value::Object(map));
         }
 
-        if split_key_value(item_content)
-            .map_err(|err| self.attach_location_for_slice(line_meta, line_idx, item_content, err))?
-            .is_some()
-        {
+        if let LineContent::Field(..) = parsed_line {
             let location = self.location_for_slice(line_meta, line_idx, item_content);
             // The rest of the line is the first field of an object one level deeper.
             line.line.raw_start = line.line.content_start;
