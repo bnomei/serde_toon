@@ -5,7 +5,6 @@ mod serde;
 
 use std::any::TypeId;
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::io::{BufRead, ErrorKind, Read};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -14,6 +13,7 @@ use ::serde::de::DeserializeOwned;
 use memchr::{memchr, memchr2, memchr3, memchr_iter};
 use serde_json::{Map, Value};
 use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use crate::arena::{ArenaView, NodeData, NodeKind, Pair, StringRef};
 use crate::{DecodeOptions, Error, Indent, Location, Result};
@@ -767,8 +767,9 @@ impl Decoder {
             } else {
                 (token, None)
             };
-            let key = self.parse_key_token(name)?;
-            if fields.row.insert(key.clone(), Value::Null).is_some() && self.strict {
+            let name = self.parse_key_token(name)?;
+            let key = SmolStr::new(&name);
+            if fields.row.insert(name, Value::Null).is_some() && self.strict {
                 return Err(Error::decode("duplicate field name"));
             }
             fields.leaves += children.as_ref().map_or(1, |children| children.leaves);
@@ -920,7 +921,7 @@ impl Decoder {
             } else {
                 continue;
             };
-            row.insert(field.key.clone(), value);
+            row.insert(field.key.to_string(), value);
         }
         Ok(row)
     }
@@ -951,7 +952,7 @@ struct Fields {
 }
 
 struct FieldEntry {
-    key: String,
+    key: SmolStr,
     children: Option<Fields>,
 }
 
@@ -1019,7 +1020,8 @@ struct LineStream<R: BufRead> {
     reader: R,
     /// The next line is read into this. Finished lines give their text back.
     buffer: String,
-    pending: VecDeque<StreamLine>,
+    /// Lines to return again, next one last. At most three wait at once.
+    pending: SmallVec<[StreamLine; 3]>,
     line_idx: usize,
     offset: usize,
 }
@@ -1029,14 +1031,14 @@ impl<R: BufRead> LineStream<R> {
         Self {
             reader,
             buffer: String::new(),
-            pending: VecDeque::new(),
+            pending: SmallVec::new(),
             line_idx: 0,
             offset: 0,
         }
     }
 
     fn push_back(&mut self, line: StreamLine) {
-        self.pending.push_front(line);
+        self.pending.push(line);
     }
 
     fn recycle(&mut self, line: StreamLine) {
@@ -1044,7 +1046,7 @@ impl<R: BufRead> LineStream<R> {
     }
 
     fn next_line(&mut self, decoder: &Decoder) -> Result<Option<StreamLine>> {
-        if let Some(line) = self.pending.pop_front() {
+        if let Some(line) = self.pending.pop() {
             return Ok(Some(line));
         }
         let mut text = std::mem::take(&mut self.buffer);
@@ -1069,9 +1071,11 @@ impl<R: BufRead> LineStream<R> {
             Some(rest) if idx == 0 => text.len() - rest.len(),
             _ => 0,
         };
-        text.truncate(text.trim_end_matches(' ').len());
+        while text.as_bytes().last() == Some(&b' ') {
+            text.pop();
+        }
         let line = &text[bom..];
-        let is_comment = line.trim_start_matches(' ').starts_with('#');
+        let is_comment = line.bytes().find(|&byte| byte != b' ') == Some(b'#');
         let parts = if is_comment {
             None
         } else {
@@ -1883,15 +1887,16 @@ fn find_unquoted(line: &str, a: u8, b: u8) -> Result<Option<usize>> {
     let bytes = line.as_bytes();
     let mut at = 0;
     loop {
-        let rest = &bytes[at..];
-        let wanted = |byte: &u8| *byte == a || *byte == b || *byte == b'"';
-        let Some(offset) = rest.iter().take(SHORT).position(wanted).or_else(|| {
-            let rest = rest.get(SHORT..)?;
-            memchr3(a, b, b'"', rest).map(|offset| SHORT + offset)
-        }) else {
-            return Ok(None);
-        };
-        at += offset;
+        let short = bytes.len().min(at + SHORT);
+        while at < short && bytes[at] != a && bytes[at] != b && bytes[at] != b'"' {
+            at += 1;
+        }
+        if at == short {
+            match memchr3(a, b, b'"', &bytes[at..]) {
+                Some(offset) => at += offset,
+                None => return Ok(None),
+            }
+        }
         if bytes[at] != b'"' {
             return Ok(Some(at));
         }
@@ -2105,7 +2110,15 @@ fn number_syntax(token: &str) -> Option<NumberSyntax> {
     (index == bytes.len()).then_some(NumberSyntax::Scientific)
 }
 
+#[inline]
 pub(super) fn trim_ascii(input: &str) -> &str {
+    match input.as_bytes() {
+        [first, .., last] if *first != b' ' && *last != b' ' => input,
+        _ => trim_spaces(input),
+    }
+}
+
+fn trim_spaces(input: &str) -> &str {
     let bytes = input.as_bytes();
     let mut start = 0;
     let mut end = bytes.len();
