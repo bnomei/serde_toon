@@ -228,6 +228,21 @@ pub fn is_canonical_unquoted_key(key: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
 }
 
+/// Equal keys have equal tags. Different keys mostly differ in length or in their last bytes.
+pub(crate) fn key_tag(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let tail = if let Some(tail) = bytes.last_chunk() {
+        u64::from_le_bytes(*tail)
+    } else if let (Some(head), Some(tail)) = (bytes.first_chunk(), bytes.last_chunk()) {
+        u64::from(u32::from_le_bytes(*head)) << 32 | u64::from(u32::from_le_bytes(*tail))
+    } else {
+        bytes
+            .iter()
+            .fold(0, |tail, &byte| tail << 8 | u64::from(byte))
+    };
+    tail.wrapping_add((bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
 pub fn is_identifier_segment(key: &str) -> bool {
     let bytes = key.as_bytes();
     if bytes.is_empty() {

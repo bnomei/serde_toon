@@ -9,7 +9,7 @@ use smol_str::SmolStr;
 
 use crate::arena::{ArenaView, Node, NodeData, NodeKind, Pair, Span, StringRef};
 use crate::error::Location;
-use crate::text::string::is_canonical_unquoted_key;
+use crate::text::string::{is_canonical_unquoted_key, key_tag};
 use crate::{DecodeOptions, Error, Indent, Result};
 
 use super::pool::with_lists;
@@ -19,8 +19,13 @@ use super::{
     NumberSyntax, Structure, TokenBuf,
 };
 
-/// Up to this many distinct keys, comparing is cheaper than building a hash index.
+/// Up to this many distinct keys, comparing them is cheaper than building any index.
 const LINEAR_KEYS: usize = 8;
+/// Up to this many, comparing their tags is cheaper than building a hash index.
+const TAGGED_KEYS: usize = 64;
+
+/// Up to this many pairs, comparing ids is cheaper than building a hash index.
+const LINEAR_PAIRS: usize = 64;
 
 /// An id that no key has.
 const NO_KEY: usize = usize::MAX;
@@ -40,6 +45,8 @@ pub fn parse_into_validate<'a>(
 #[derive(Default)]
 pub struct ParserLists {
     lines: Vec<ScanLine>,
+    /// `key_tag` of the first `TAGGED_KEYS` keys, once there are more than `LINEAR_KEYS`.
+    key_tags: Vec<u64>,
     /// The key that last followed each key, or `NO_KEY`.
     next_keys: Vec<usize>,
     /// The pairs of every unfinished object, innermost last.
@@ -62,7 +69,7 @@ struct ArenaParser<'a, 'b> {
     arena: &'b mut ArenaView<'a>,
     indent_size: usize,
     strict: bool,
-    /// Ids by key, once there are more than `LINEAR_KEYS`.
+    /// Ids by key, once there are more than `TAGGED_KEYS`.
     key_lookup: HashMap<SmolStr, usize>,
     lists: &'b mut ParserLists,
     /// The last key seen.
@@ -83,6 +90,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     ) -> Self {
         let Indent::Spaces(indent_size) = options.indent;
         lists.lines.clear();
+        lists.key_tags.clear();
         lists.next_keys.clear();
         lists.open_pairs.clear();
         lists.open_items.clear();
@@ -386,7 +394,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let leaf_count: usize = fields.iter().map(FieldEntry::leaf_count).sum();
         let mut plan = RowPlan::default();
         let start = self.lists.open_pairs.len();
-        let mut pair_index = None;
+        let mut seen = SeenKeys::default();
         let mut entries = 0;
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
@@ -475,7 +483,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             insert_pair(
                 &mut self.lists.open_pairs,
                 start,
-                &mut pair_index,
+                &mut seen,
                 key_id,
                 value,
                 self.strict,
@@ -653,7 +661,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         cursor: &mut usize,
     ) -> usize {
         let mut pairs = Vec::with_capacity(fields.len());
-        let mut slots = None;
+        let mut seen = SeenKeys::default();
         for field in fields {
             let value = if field.children.is_empty() {
                 let Some(&value) = values.get(*cursor) else {
@@ -667,7 +675,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             };
             let key = self.intern_key(&field.key.value);
             // Duplicate field names are rejected while parsing the header.
-            insert_pair(&mut pairs, 0, &mut slots, key, value, false)
+            insert_pair(&mut pairs, 0, &mut seen, key, value, false)
                 .expect("non-strict insertion cannot fail");
         }
         self.push_object(&pairs)
@@ -859,7 +867,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         let in_list_item = first.is_some();
         let start = self.lists.open_pairs.len();
         self.lists.open_pairs.extend(first);
-        let mut index = None;
+        let mut seen = SeenKeys {
+            next: first.map_or(0, |pair| pair.key + 1),
+            index: None,
+        };
         while idx < scan.lines.len() {
             let line = &scan.lines[idx];
             if line.is_comment {
@@ -924,7 +935,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
                     insert_pair(
                         &mut self.lists.open_pairs,
                         start,
-                        &mut index,
+                        &mut seen,
                         key_id,
                         parsed.node_id,
                         self.strict,
@@ -952,7 +963,7 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
             insert_pair(
                 &mut self.lists.open_pairs,
                 start,
-                &mut index,
+                &mut seen,
                 key_id,
                 value_id,
                 self.strict,
@@ -1441,6 +1452,10 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
         }
         let id = if keys.len() <= LINEAR_KEYS {
             keys.iter().position(|other| other == key)?
+        } else if keys.len() <= TAGGED_KEYS {
+            let tag = key_tag(key);
+            let mut tags = self.lists.key_tags.iter().zip(keys);
+            tags.position(|(other, text)| *other == tag && text == key)?
         } else {
             *self.key_lookup.get(key)?
         };
@@ -1465,10 +1480,14 @@ impl<'a, 'b> ArenaParser<'a, 'b> {
     fn insert_new_key(&mut self, key: SmolStr) -> usize {
         let id = self.arena.keys.len();
         self.arena.keys.push(key);
-        if id == LINEAR_KEYS {
+        if (LINEAR_KEYS..TAGGED_KEYS).contains(&id) {
+            let untagged = &self.arena.keys[self.lists.key_tags.len()..];
+            let tags = untagged.iter().map(|key| key_tag(key));
+            self.lists.key_tags.extend(tags);
+        } else if id == TAGGED_KEYS {
             self.key_lookup
                 .extend(self.arena.keys.iter().cloned().zip(0..));
-        } else if id > LINEAR_KEYS {
+        } else if id > TAGGED_KEYS {
             self.key_lookup.insert(self.arena.keys[id].clone(), id);
         }
         if let Some(next) = self.lists.next_keys.get_mut(self.last_key) {
@@ -1634,22 +1653,40 @@ fn is_number_token(token: &str) -> bool {
     }
 }
 
+/// The keys of an unfinished object.
+#[derive(Default)]
+struct SeenKeys {
+    /// Every key so far has a lower id. Ids follow the order in which a document first uses
+    /// its keys, so most objects never get a key that could be a repeated one.
+    next: usize,
+    /// Positions by key, for an object of more than `LINEAR_PAIRS` that does get one.
+    index: Option<HashMap<usize, usize>>,
+}
+
 /// Adds a pair to the object whose pairs begin at `start`.
 fn insert_pair(
     pairs: &mut Vec<Pair>,
     start: usize,
-    pair_index: &mut Option<HashMap<usize, usize>>,
+    seen: &mut SeenKeys,
     key: usize,
     value: usize,
     reject_duplicate: bool,
 ) -> Result<()> {
-    const LINEAR_LIMIT: usize = 8;
-    let existing = match pair_index.as_ref() {
-        Some(index) => index.get(&key).copied(),
-        None => pairs[start..]
-            .iter()
-            .position(|pair| pair.key == key)
-            .map(|at| start + at),
+    let existing = if key >= seen.next {
+        seen.next = key + 1;
+        None
+    } else if pairs.len() - start <= LINEAR_PAIRS {
+        let at = pairs[start..].iter().position(|pair| pair.key == key);
+        at.map(|at| start + at)
+    } else {
+        let index = seen.index.get_or_insert_with(|| {
+            pairs[start..]
+                .iter()
+                .map(|pair| pair.key)
+                .zip(start..)
+                .collect()
+        });
+        index.get(&key).copied()
     };
     if let Some(idx) = existing {
         if reject_duplicate {
@@ -1658,20 +1695,10 @@ fn insert_pair(
         pairs[idx].value = value;
         return Ok(());
     }
-    let idx = pairs.len();
-    pairs.push(Pair { key, value });
-    if let Some(index) = pair_index {
-        index.insert(key, idx);
-    } else if pairs.len() - start > LINEAR_LIMIT {
-        *pair_index = Some(
-            pairs
-                .iter()
-                .enumerate()
-                .skip(start)
-                .map(|(i, pair)| (pair.key, i))
-                .collect(),
-        );
+    if let Some(index) = &mut seen.index {
+        index.insert(key, pairs.len());
     }
+    pairs.push(Pair { key, value });
     Ok(())
 }
 

@@ -78,3 +78,37 @@ fn only_numbers_decode_as_numbers() {
         assert!(from_str::<u64>(input).is_err(), "u64 from {input}");
     }
 }
+
+/// Small, medium and large objects find their keys in different ways.
+#[test]
+fn objects_tell_long_similar_keys_apart_in_any_order() {
+    for size in [5, 40, 100] {
+        let keys: Vec<String> = (0..size).map(|i| format!("k{i:03}_identifier")).collect();
+        let object = |indexes: &mut dyn Iterator<Item = usize>| -> String {
+            indexes.map(|i| format!("  {}: {i}\n", keys[i])).collect()
+        };
+        let forward = object(&mut (0..size));
+        let backward = object(&mut (0..size).rev());
+        let input = format!("forward:\n{forward}backward:\n{backward}");
+
+        let strict = DecodeOptions::new();
+        let value = decode_to_value_with_options(&input, &strict).unwrap();
+        for name in ["forward", "backward"] {
+            let fields = value[name].as_object().unwrap();
+            assert_eq!(fields.len(), size);
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(fields[key], i, "{name} {key}");
+            }
+        }
+
+        let repeated = format!("{input}  {}: 7000\n", keys[1]);
+        let error = decode_to_value_with_options(&repeated, &strict).unwrap_err();
+        assert_eq!(error.message, "duplicate key");
+        let lenient = DecodeOptions::new().with_strict(false);
+        let value = decode_to_value_with_options(&repeated, &lenient).unwrap();
+        let fields = value["backward"].as_object().unwrap();
+        assert_eq!(fields.len(), size);
+        assert_eq!(fields[&keys[1]], 7000);
+        assert_eq!(fields.keys().next(), keys.last());
+    }
+}
