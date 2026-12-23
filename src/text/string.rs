@@ -112,6 +112,10 @@ pub fn analyze_string(value: &str, delimiter: char) -> (bool, bool) {
     let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
         return (true, false);
     };
+    // Long text mostly has a line break early on, which settles the answer.
+    if bytes.len() > 64 && find_escape(bytes).is_some() {
+        return (true, true);
+    }
     let classes = bytes
         .iter()
         .fold(0, |classes, &byte| classes | CLASS[byte as usize]);
@@ -172,14 +176,11 @@ pub fn escape_string_into(out: &mut String, value: &str) {
 }
 
 pub fn escape_string_into_bytes<B: ByteSink>(out: &mut B, value: &str) {
-    let bytes = value.as_bytes();
-    let mut start = 0;
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if CLASS[byte as usize] & ESCAPE == 0 {
-            continue;
-        }
-        out.extend_bytes(&bytes[start..idx]);
-        start = idx + 1;
+    let mut rest = value.as_bytes();
+    while let Some(at) = find_escape(rest) {
+        out.extend_bytes(&rest[..at]);
+        let byte = rest[at];
+        rest = &rest[at + 1..];
         match byte {
             b'\n' => out.extend_bytes(b"\\n"),
             b'\r' => out.extend_bytes(b"\\r"),
@@ -193,7 +194,24 @@ pub fn escape_string_into_bytes<B: ByteSink>(out: &mut B, value: &str) {
             }
         }
     }
-    out.extend_bytes(&bytes[start..]);
+    out.extend_bytes(rest);
+}
+
+fn find_escape(bytes: &[u8]) -> Option<usize> {
+    let needs_escape = |byte: u8| (byte < b' ') | (byte == b'"') | (byte == b'\\');
+    let mut at = 0;
+    for chunk in bytes.as_chunks::<16>().0 {
+        // Without an early exit this compiles to vector instructions.
+        if chunk
+            .iter()
+            .fold(false, |found, &byte| found | needs_escape(byte))
+        {
+            break;
+        }
+        at += chunk.len();
+    }
+    let offset = bytes[at..].iter().position(|&byte| needs_escape(byte))?;
+    Some(at + offset)
 }
 
 pub fn is_canonical_unquoted_key(key: &str) -> bool {
