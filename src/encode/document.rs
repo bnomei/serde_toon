@@ -13,13 +13,14 @@ use std::mem::take;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Impossible, Serialize, SerializeMap as _, Serializer as _};
 use serde_json::{Error, Number, Value};
+use smallvec::SmallVec;
 
-use crate::text::string::is_canonical_unquoted_key;
+use crate::text::string::{is_canonical_unquoted_key, key_tag};
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Up to this many keys, comparing all pairs is cheaper than hashing them.
-const PAIRWISE_KEYS: usize = 16;
+/// Up to this many keys, comparing the tags of all pairs is cheaper than hashing them.
+const TAGGED_KEYS: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Node {
@@ -332,10 +333,29 @@ impl Document {
         };
     }
 
+    /// Whether a key of the open object at `start` repeats.
+    fn has_repeated_key(&self, start: usize) -> bool {
+        let mut keys = SmallVec::<[(u64, usize); TAGGED_KEYS]>::new();
+        let mut at = start + 1;
+        while at < self.nodes.len() {
+            let text = self.string(at);
+            let tag = key_tag(text);
+            if keys
+                .iter()
+                .any(|&(other, key)| other == tag && self.string(key) == text)
+            {
+                return true;
+            }
+            keys.push((tag, at));
+            at += 1 + self.nodes[at + 1].size();
+        }
+        false
+    }
+
     /// Keeps the first position and the last value of a repeated key, like
     /// `serde_json::Map`. Returns the number of entries left.
     fn drop_duplicate_keys(&mut self, start: usize, len: usize) -> usize {
-        if len < 2 {
+        if len <= TAGGED_KEYS && !self.has_repeated_key(start) {
             return len;
         }
         let mut keys = Vec::with_capacity(len);
@@ -343,13 +363,6 @@ impl Document {
         while at < self.nodes.len() {
             keys.push(at);
             at += 1 + self.nodes[at + 1].size();
-        }
-        let differs = |i: usize| {
-            let key = self.string(keys[i]);
-            keys[..i].iter().all(|&other| self.string(other) != key)
-        };
-        if len <= PAIRWISE_KEYS && (1..len).all(differs) {
-            return len;
         }
 
         let mut entries: Vec<(usize, usize)> = Vec::with_capacity(len);
