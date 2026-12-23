@@ -20,7 +20,7 @@ use crate::text::string::{is_canonical_unquoted_key, key_tag};
 type Result<T> = std::result::Result<T, Error>;
 
 /// Up to this many keys, comparing the tags of all pairs is cheaper than hashing them.
-const TAGGED_KEYS: usize = 32;
+const TAGGED_KEYS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Node {
