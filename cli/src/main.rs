@@ -1,3 +1,6 @@
+//! Convert one document per process. Explicit flags and known extensions select
+//! the codec before reading. Only files of unknown type need buffered detection.
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, IntoInnerError, Read, Write};
@@ -16,7 +19,7 @@ const BUFFER: usize = 64 * 1024;
 #[derive(Parser, Debug)]
 #[command(name = "toon", version, about = "TOON encoder/decoder")]
 struct Args {
-    /// Input file path (.json or .toon). Omit or use '-' to read from stdin.
+    /// Input file (.json, .toon, or auto-detected). Omit or use '-' for stdin (JSON by default).
     input: Option<String>,
 
     /// Output file path (prints to stdout if omitted).
@@ -243,7 +246,7 @@ fn detect_auto_kind(input: &str) -> AutoDetectKind {
     let Some(ch) = input.chars().find(|ch| !ch.is_whitespace()) else {
         return AutoDetectKind::Uncertain;
     };
-    if ch.is_ascii_alphabetic() || ch == '_' {
+    if ch.is_ascii_alphabetic() || ch == '_' || is_root_array_header(input) {
         return AutoDetectKind::Toon;
     }
     // Both key detectors require a colon. Skip their scans on long scalar arrays.
@@ -263,6 +266,27 @@ fn detect_auto_kind(input: &str) -> AutoDetectKind {
     } else {
         AutoDetectKind::Uncertain
     }
+}
+
+/// A JSON array can end at `[3]`, but only TOON continues with `:` or `{`.
+/// Leave count and field validation to the decoder.
+fn is_root_array_header(input: &str) -> bool {
+    let mut text = input
+        .strip_prefix('\u{feff}')
+        .unwrap_or(input)
+        .trim_start_matches([' ', '\r', '\n']);
+    while text.starts_with('#') {
+        let Some((_, rest)) = text.split_once('\n') else {
+            return false;
+        };
+        text = rest.trim_start_matches([' ', '\r', '\n']);
+    }
+    let Some(rest) = text.strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let rest = rest.strip_prefix(['|', '\t']).unwrap_or(rest);
+    rest.starts_with("]{") || rest.starts_with("]:")
 }
 
 fn find_json_quoted_key(input: &str) -> Option<usize> {

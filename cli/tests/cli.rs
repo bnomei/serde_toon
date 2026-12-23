@@ -4,6 +4,7 @@ use std::path::Path;
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
+use serde_json::json;
 use tempfile::TempDir;
 
 fn write_file(path: &Path, contents: &str) {
@@ -64,6 +65,33 @@ fn auto_detects_toon_with_unknown_extension() {
         .assert()
         .success()
         .stdout(expected);
+}
+
+#[test]
+fn auto_detects_root_arrays_in_text_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = dir.path().join("input.txt");
+    for (text, expected) in [
+        ("[1]{id,name}:\n  7,Ada", json!([{"id":7,"name":"Ada"}])),
+        ("[2|]: red|blue", json!(["red", "blue"])),
+        ("[2\t]: 1\t2", json!([1, 2])),
+        ("\u{feff}# names\n\n[2]: Ada,Lin", json!(["Ada", "Lin"])),
+        ("[0]:", json!([])),
+    ] {
+        write_file(&input, text);
+        cargo_bin_cmd!("toon")
+            .arg(&input)
+            .assert()
+            .success()
+            .stdout(serde_json::to_string_pretty(&expected).unwrap());
+    }
+
+    write_file(&input, r#"[{"id":7,"name":"Ada"}]"#);
+    cargo_bin_cmd!("toon")
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout("[1]{id,name}:\n  7,Ada");
 }
 
 #[test]
