@@ -23,8 +23,12 @@ use ::serde::Deserialize;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+/// Below this many values, waking other threads costs more than they save.
 #[cfg(feature = "parallel")]
-const PARALLEL_ARRAY_MIN_ITEMS: usize = 64;
+const PARALLEL_MIN_VALUES: usize = 32 * 1024;
+/// Every chunk wakes a thread, so each must hold at least this many values.
+#[cfg(feature = "parallel")]
+const PARALLEL_CHUNK_VALUES: usize = 8 * 1024;
 
 /// A shared map layout costs one extra map, so use it only for this many rows or more.
 const MIN_LAYOUT_ROWS: usize = 3;
@@ -33,13 +37,11 @@ pub fn from_str<T: DeserializeOwned>(input: &str, options: &DecodeOptions) -> Re
     let mut arena = pool::take_arena(input);
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
-        if is_value::<T>() && !arena.keys.iter().any(|key| is_private_key(key)) {
+        if is_value::<T>() && !has_private_key(&arena) {
             return arena_to_value(&arena, root).map(value_as);
         }
         let mut de = self::serde::ArenaDeserializer::new(&arena, root);
-        T::deserialize(&mut de).map_err(|err| {
-            Error::deserialize_with_source(format!("deserialize failed: {err}"), err)
-        })
+        T::deserialize(&mut de).map_err(deserialize_failed)
     })();
     pool::put_arena_parts(arena.into_parts());
     result
@@ -64,31 +66,47 @@ pub fn from_str_parallel<T: DeserializeOwned + Send>(
     let result = (|| {
         let root = parser::parse_into(&mut arena, options)?;
         let node = &arena.nodes[root];
-        if matches!(node.kind, NodeKind::Array) {
-            let children = arena.children(node);
-            if children.len() >= PARALLEL_ARRAY_MIN_ITEMS {
-                let results: Vec<Result<T>> = children
-                    .par_iter()
-                    .map(|child| {
-                        let mut de = self::serde::ArenaDeserializer::new(&arena, *child);
-                        T::deserialize(&mut de).map_err(|err| {
-                            Error::deserialize_with_source(
-                                format!("deserialize failed: {err}"),
-                                err,
-                            )
-                        })
-                    })
-                    .collect();
-                return results.into_iter().collect();
-            }
+        if !matches!(node.kind, NodeKind::Array) {
+            let mut de = self::serde::ArenaDeserializer::new(&arena, root);
+            return Vec::<T>::deserialize(&mut de).map_err(deserialize_failed);
         }
-        let mut de = self::serde::ArenaDeserializer::new(&arena, root);
-        Vec::<T>::deserialize(&mut de).map_err(|err| {
-            Error::deserialize_with_source(format!("deserialize failed: {err}"), err)
-        })
+        let children = arena.children(node);
+        let to_values = is_value::<T>() && !has_private_key(&arena);
+        let decode = |children: &[usize]| -> Result<Vec<T>> {
+            if to_values {
+                let values = array_to_values(&arena, children)?;
+                return Ok(values.into_iter().map(value_as).collect());
+            }
+            children
+                .iter()
+                .map(|&child| {
+                    let mut de = self::serde::ArenaDeserializer::new(&arena, child);
+                    T::deserialize(&mut de).map_err(deserialize_failed)
+                })
+                .collect()
+        };
+        let values = arena.children.len() + arena.pairs.len();
+        // Ask for the number of threads last, because that starts them.
+        if values < PARALLEL_MIN_VALUES || children.len() < 2 || rayon::current_num_threads() == 1 {
+            return decode(children);
+        }
+        let chunks = (values / PARALLEL_CHUNK_VALUES).min(rayon::current_num_threads());
+        let chunks: Vec<Result<Vec<T>>> = children
+            .par_chunks(children.len().div_ceil(chunks))
+            .map(decode)
+            .collect();
+        let mut items = Vec::with_capacity(children.len());
+        for chunk in chunks {
+            items.append(&mut chunk?);
+        }
+        Ok(items)
     })();
     pool::put_arena_parts(arena.into_parts());
     result
+}
+
+fn deserialize_failed(err: self::serde::ArenaDeError) -> Error {
+    Error::deserialize_with_source(format!("deserialize failed: {err}"), err)
 }
 
 pub fn from_slice<T: DeserializeOwned>(input: &[u8], options: &DecodeOptions) -> Result<T> {
@@ -132,6 +150,10 @@ pub fn from_reader_streaming<T: DeserializeOwned, R: BufRead>(
 /// only its own `Deserialize` can tell what the object is.
 fn is_private_key(key: &str) -> bool {
     key.starts_with("$serde_json::private::")
+}
+
+fn has_private_key(arena: &ArenaView<'_>) -> bool {
+    arena.keys.iter().any(|key| is_private_key(key))
 }
 
 /// Whether `T` is `Value`, which need not be deserialized from anything else.
@@ -199,48 +221,7 @@ fn arena_to_value(arena: &ArenaView<'_>, node_index: usize) -> Result<Value> {
             }
             _ => Err(Error::decode("invalid number payload")),
         },
-        NodeKind::Array => {
-            let children = arena.children(node);
-            let mut items = Vec::with_capacity(children.len());
-            let mut layout: Option<Map<String, Value>> = None;
-            let mut previous: &[Pair] = &[];
-            for (index, &child) in children.iter().enumerate() {
-                let row = &arena.nodes[child];
-                if row.kind != NodeKind::Object {
-                    items.push(arena_to_value(arena, child)?);
-                    continue;
-                }
-                let pairs = arena.pairs(row);
-                let same_keys = !pairs.is_empty()
-                    && pairs.len() == previous.len()
-                    && pairs.iter().zip(previous).all(|(a, b)| a.key == b.key);
-                previous = pairs;
-                if !same_keys {
-                    layout = None;
-                    items.push(arena_to_value(arena, child)?);
-                    continue;
-                }
-                let mut map = match &layout {
-                    Some(layout) => copy_layout(layout),
-                    None if children.len() - index < MIN_LAYOUT_ROWS => {
-                        items.push(arena_to_value(arena, child)?);
-                        continue;
-                    }
-                    None => {
-                        let mut map = Map::with_capacity(pairs.len());
-                        for pair in pairs {
-                            map.insert(object_key(arena, pair)?.to_string(), Value::Null);
-                        }
-                        copy_layout(layout.insert(map))
-                    }
-                };
-                for (value, pair) in map.values_mut().zip(pairs) {
-                    *value = arena_to_value(arena, pair.value)?;
-                }
-                items.push(Value::Object(map));
-            }
-            Ok(Value::Array(items))
-        }
+        NodeKind::Array => array_to_values(arena, arena.children(node)).map(Value::Array),
         NodeKind::Object => {
             let mut map = Map::with_capacity(node.child_len);
             for pair in arena.pairs(node) {
@@ -274,6 +255,48 @@ fn number_value(token: &str) -> Option<serde_json::Number> {
         .parse::<f64>()
         .ok()
         .and_then(serde_json::Number::from_f64)
+}
+
+fn array_to_values(arena: &ArenaView<'_>, children: &[usize]) -> Result<Vec<Value>> {
+    let mut items = Vec::with_capacity(children.len());
+    let mut layout: Option<Map<String, Value>> = None;
+    let mut previous: &[Pair] = &[];
+    for (index, &child) in children.iter().enumerate() {
+        let row = &arena.nodes[child];
+        if row.kind != NodeKind::Object {
+            items.push(arena_to_value(arena, child)?);
+            continue;
+        }
+        let pairs = arena.pairs(row);
+        let same_keys = !pairs.is_empty()
+            && pairs.len() == previous.len()
+            && pairs.iter().zip(previous).all(|(a, b)| a.key == b.key);
+        previous = pairs;
+        if !same_keys {
+            layout = None;
+            items.push(arena_to_value(arena, child)?);
+            continue;
+        }
+        let mut map = match &layout {
+            Some(layout) => copy_layout(layout),
+            None if children.len() - index < MIN_LAYOUT_ROWS => {
+                items.push(arena_to_value(arena, child)?);
+                continue;
+            }
+            None => {
+                let mut map = Map::with_capacity(pairs.len());
+                for pair in pairs {
+                    map.insert(object_key(arena, pair)?.to_string(), Value::Null);
+                }
+                copy_layout(layout.insert(map))
+            }
+        };
+        for (value, pair) in map.values_mut().zip(pairs) {
+            *value = arena_to_value(arena, pair.value)?;
+        }
+        items.push(Value::Object(map));
+    }
+    Ok(items)
 }
 
 fn object_key<'a>(arena: &'a ArenaView<'_>, pair: &Pair) -> Result<&'a str> {
