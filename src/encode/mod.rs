@@ -67,13 +67,20 @@ pub fn to_vec<T: Serialize>(value: &T, options: &EncodeOptions) -> Result<Vec<u8
 }
 
 pub fn to_writer<T: Serialize, W: Write>(
-    writer: W,
+    mut writer: W,
     value: &T,
     options: &EncodeOptions,
 ) -> Result<()> {
     validate_options(options)?;
-    let document = serialize(value, options)?;
-    let mut encoder = Encoder::new(&document, options, take_scratch(), Writer(writer));
+    write_document(&serialize(value, options)?, options, &mut writer)
+}
+
+fn write_document(
+    document: &Document,
+    options: &EncodeOptions,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let mut encoder = Encoder::new(document, options, take_scratch(), Writer(writer));
     encoder.encode_root()?;
     encoder.sink.write(&mut encoder.out)?;
     keep_scratch(encoder.out);
@@ -159,9 +166,10 @@ impl Sink for InMemory {
     }
 }
 
-struct Writer<W>(W);
+/// Not generic, or every caller would compile the encoder again.
+struct Writer<'w>(&'w mut dyn Write);
 
-impl<W: Write> Writer<W> {
+impl Writer<'_> {
     fn write(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if !out.is_empty() {
             self.0
@@ -173,7 +181,7 @@ impl<W: Write> Writer<W> {
     }
 }
 
-impl<W: Write> Sink for Writer<W> {
+impl Sink for Writer<'_> {
     fn finish_line(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if out.len() < WRITE_CHUNK {
             return Ok(());
